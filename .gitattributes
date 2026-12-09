@@ -1,0 +1,10 @@
+# Template in the authors' repository: submission/github/gitattributes,
+# copied to .gitattributes by submission/make_submission.sh.
+# Text files are stored with LF; scripts are checked out with LF everywhere.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+# the patch must stay byte-exact to apply
+*.patch -text
+*.xz binary
+*.gz binary
