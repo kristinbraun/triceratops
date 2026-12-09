@@ -1,0 +1,62 @@
+MIT License
+
+Copyright (c) 2026 Kristin Braun, Florian Rösel
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+This license covers the changes to HiGHS marked "TRICERATOPS" in
+triceratops/, the Python code in generator/, the script and option files
+in examples/ and the scripts and option files in study/.
+HiGHS itself is distributed under its own MIT license, see
+triceratops/LICENSE.txt; its third-party components are listed in
+triceratops/THIRD_PARTY_NOTICES.md.
+
+-------------------------------------------------------------------------------
+
+Instances
+
+The instance files in generator/file_creation/instances/ (OSiL files) and the
+LPs and breakpoint files in examples/ are not covered by the MIT license
+above. They are adapted from instances of MINLPLib (https://www.minlplib.org),
+which is licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/), and are distributed under the
+same license.
+
+Changes: the MINLPLib instances were presolved and converted to OSiL as
+described in K. Braun and R. Burlacu, "Benchmarking Piecewise Linear
+Reformulations for MINLPs: A Computational Study Based on the Open-Source
+Framework PWL-T-Rex" (Optimization Online preprint, 2025); the files carry the
+prefix "t_". The LPs and breakpoint files in examples/ were generated from
+these OSiL files with the generator in generator/. Source and references of
+the original instance NAME (file t_NAME.osil) are given on its MINLPLib page,
+https://www.minlplib.org/NAME.html.
+
+-------------------------------------------------------------------------------
+
+Results of the computational study
+
+The data files in study/ (the files with the extensions .csv and .txt outside
+study/solvers/: the per-run results, the run sets in
+study/hpc_solve/plots/run_sets/, the list of test instances and the
+statistics of the LPs) are not covered by the MIT license above. They are
+Copyright (c) 2026 Kristin Braun, Florian Rösel, and are distributed under
+CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Please cite the
+article when using them.

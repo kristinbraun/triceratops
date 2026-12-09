@@ -1,0 +1,11 @@
+# Conda environment for the generator:
+#   conda env create -f environment.yml && conda activate pwl_generator
+# The package versions are those of requirements.txt.
+name: pwl_generator
+channels:
+  - conda-forge
+dependencies:
+  - python=3.14
+  - pip
+  - pip:
+      - -r requirements.txt

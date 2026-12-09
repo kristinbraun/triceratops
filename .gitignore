@@ -1,0 +1,18 @@
+# Template in the authors' repository: submission/github/gitignore,
+# copied to .gitignore by submission/make_submission.sh.
+# build folders of TRICERATOPS
+/build/
+/triceratops/build/
+# output of examples/run_example.sh and of the generator
+/examples/runs/
+/generator/file_creation/instances/lp_reformulated/
+/generator/file_creation/bp_out/
+/generator/file_creation/logs/*
+!/generator/file_creation/logs/.gitkeep
+# output of study/reproduce.py
+/study/hpc_solve/plots/figures/
+/study/hpc_solve/plots/tables/
+__pycache__/
+/study/hpc_solve/results_hr_variants_full.csv
+/study/hpc_solve/plots/figures_*/
+/study/hpc_solve/plots/tables_*/

@@ -1,0 +1,10 @@
+# H13: HiGHS 1.13.1 with its default algorithm options (solver=choose,
+# presolve=choose, dual simplex, default scaling and pricing), no breakpoint
+# file. Fixed as in all arms: one thread, parallel off, time limit 3600 s.
+log_dev_level=0
+threads=1
+parallel="off"
+log_to_console=false
+log_file="Highs.log"
+time_limit=3600
+

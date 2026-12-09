@@ -1,0 +1,12 @@
+# H13-primal: HiGHS 1.13.1 with the primal simplex method
+# (simplex_strategy=4); presolve, scaling, pricing (Devex) and price
+# strategy at the defaults, no breakpoint file. Fixed as in all arms: one
+# thread, parallel off, time limit 3600 s.
+log_dev_level=0
+threads=1
+parallel="off"
+solver="simplex"
+simplex_strategy=4
+log_to_console=false
+log_file="Highs.log"
+time_limit=3600

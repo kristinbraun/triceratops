@@ -1,0 +1,17 @@
+blocks with inconsistent counts: 27
+LPs whose block count != k: 0 of 2533
+bp                                      10          100         1000       10000
+LPs                                   700.000     700.000     672.000    461.000
+blocks                             402149.000  402149.000  219378.000  28152.000
+convex %                               85.348      85.269      91.315     93.318
+concave %                              14.059      14.060       7.582      6.486
+mixed %                                 0.518       0.610       0.993      0.195
+linear %                                0.074       0.060       0.110      0.000
+kmax = N %                             96.888      96.859      95.180     99.478
+kmax/N q10                              1.000       1.000       1.000      1.000
+kmax/N q25                              1.000       1.000       1.000      1.000
+kmax/N q50                              1.000       1.000       1.000      1.000
+kmax/N q75                              1.000       1.000       1.000      1.000
+extreme share median                    1.000       1.000       1.000      1.000
+extreme share mean                      0.985       0.974       0.958      0.997
+LP-median kmax/N, median over LPs       1.000       1.000       1.000      1.000

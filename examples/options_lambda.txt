@@ -1,0 +1,14 @@
+# lambda-MIP (arm lambda of the paper): primal simplex of HiGHS on the same LP,
+# without breakpoint file. Same options as in the computational study.
+log_dev_level=0
+simplex_strategy=4
+threads=1
+simplex_primal_edge_weight_strategy=0
+simplex_price_strategy=0
+simplex_scale_strategy=2
+solver="simplex"
+parallel="off"
+presolve="off"
+log_to_console=false
+log_file="Highs.log"
+time_limit=3600

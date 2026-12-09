@@ -1,0 +1,62 @@
+cff-version: 1.2.0
+message: >-
+  If you use TRICERATOPS, the generator or the data, please cite the paper
+  given under preferred-citation.
+type: software
+title: >-
+  TRICERATOPS: block pricing in the primal simplex method of HiGHS for LP
+  relaxations of piecewise linear MIPs
+abstract: >-
+  TRICERATOPS (TRIple-Column Extreme-point Reduced-cost Affine Toolkit for
+  Optimized Primal Simplex) is a modification of HiGHS 1.13.1 whose primal
+  simplex method treats the breakpoint columns of each piecewise linear
+  function of an LP relaxation as a block and prices them by bisection over
+  the vertices of their convex hull. The repository also holds the
+  generator of the LP relaxations and breakpoint files, example instances,
+  and the results and evaluation scripts of the computational study of the
+  paper.
+authors:
+  - family-names: Braun
+    given-names: Kristin
+    orcid: "https://orcid.org/0000-0002-3457-1755"
+    affiliation: Fraunhofer Institute for Integrated Circuits IIS
+  - family-names: Rösel
+    given-names: Florian
+    orcid: "https://orcid.org/0000-0003-3583-9925"
+    affiliation: Friedrich-Alexander-Universität Erlangen-Nürnberg
+version: 1.0.0
+license:
+  - MIT
+  - CC-BY-4.0
+keywords:
+  - simplex method
+  - pricing
+  - piecewise linear approximation
+  - mixed-integer nonlinear programming
+  - linear programming
+  - HiGHS
+preferred-citation:
+  type: article
+  title: >-
+    Pricing in Logarithmic Time: The Primal Simplex Method on LP Relaxations
+    of Piecewise Linear MIPs
+  authors:
+    - family-names: Braun
+      given-names: Kristin
+      orcid: "https://orcid.org/0000-0002-3457-1755"
+    - family-names: Rösel
+      given-names: Florian
+      orcid: "https://orcid.org/0000-0003-3583-9925"
+  status: submitted
+  year: 2026
+references:
+  - type: software
+    title: HiGHS
+    version: 1.13.1
+    authors:
+      - family-names: Hall
+        given-names: Julian
+      - family-names: Galabova
+        given-names: Ivet
+    url: "https://github.com/ERGO-Code/HiGHS"
+    license: MIT

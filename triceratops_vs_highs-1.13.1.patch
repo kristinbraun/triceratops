@@ -1,0 +1,4538 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -825,7 +825,10 @@
+     ${PROJECT_SOURCE_DIR}/highs/qpsolver
+     ${PROJECT_SOURCE_DIR}/highs/simplex
+     ${PROJECT_SOURCE_DIR}/highs/test_kkt
+-    ${PROJECT_SOURCE_DIR}/highs/util)
++    # TRICERATOPS begin
++    ${PROJECT_SOURCE_DIR}/highs/util
++    ${PROJECT_SOURCE_DIR}/highs/custom)
++    # TRICERATOPS end
+ 
+   # explicitly switch on colored output for ninja
+   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+--- a/cmake/sources.cmake
++++ b/cmake/sources.cmake
+@@ -20,6 +20,7 @@
+   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/highs/simplex>
+   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/highs/test_kkt>
+   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/highs/util>
++  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/highs/custom>  # TRICERATOPS
+   $<BUILD_INTERFACE:${HIGHS_BINARY_DIR}>)
+ 
+ set(cupdlp_sources
+@@ -437,7 +438,11 @@
+     util/HighsUtils.cpp
+     util/HSet.cpp
+     util/HVectorBase.cpp
+-    util/stringutil.cpp)
++    # TRICERATOPS begin
++    util/stringutil.cpp
++    custom/CReadBreakpoints.cpp
++    custom/PWLStructure.cpp)
++    # TRICERATOPS end
+ 
+ # add catch header?
+ set(highs_headers
+@@ -600,5 +605,10 @@
+     util/HVector.h
+     util/HVectorBase.h
+     util/stringutil.h
++    # TRICERATOPS begin
++    custom/CReadBreakpoints.h
++    custom/PWLStructure.h
++    custom/CStatus.h
++    # TRICERATOPS end
+     Highs.h
+   )
+--- a/highs/Highs.h
++++ b/highs/Highs.h
+@@ -22,6 +22,10 @@
+ #include "presolve/ICrash.h"
+ #include "presolve/PresolveComponent.h"
+ 
++// TRICERATOPS begin
++#include "custom/CReadBreakpoints.h"
++
++// TRICERATOPS end
+ /**
+  * @brief Return the version
+  */
+@@ -239,6 +243,15 @@
+   HighsStatus readSolution(const std::string& filename,
+                            const HighsInt style = kSolutionStyleRaw);
+ 
++  // TRICERATOPS begin
++
++  /**
++   * Custom
++   * @brief Read a HiGHS breakpoint file in a given style
++   */
++  HighsStatus readBreakpoints(const std::string& filename);
++
++  // TRICERATOPS end
+   /**
+    * @brief Assess the validity, integrality and feasibility of the
+    * current primal solution. Of value after calling
+@@ -1565,6 +1578,11 @@
+   // Highs::optimizeModel() and, assuming that this is always done, it checks
+   // whether Highs::optimizeModel() is called recursively.
+   bool called_return_from_optimize_model = true;
++  // TRICERATOPS begin
++  // Set when a breakpoint file was read; the next optimizeModel
++  // computes the chains of the blocks inside the run clock
++  bool block_hulls_pending_ = false;
++  // TRICERATOPS end
+   HighsInt debug_optimize_call_num_ = 0;
+ 
+   bool written_log_header_ = false;
+--- /dev/null
++++ b/highs/custom/CReadBreakpoints.cpp
+@@ -0,0 +1,512 @@
++// TRICERATOPS: new file, not part of HiGHS 1.13.1
++#include <algorithm>
++#include <chrono>
++#include <fstream>
++#include <map>
++#include <numeric>
++#include <set>
++#include <string>
++
++#include "HConfig.h"
++#include "custom/CReadBreakpoints.h"
++
++namespace Custom {
++
++namespace {
++
++// Removes everything readBreakpointsFile sets in lp, so that a failed read
++// leaves the LP without block structure.
++void clearBlockData(HighsLp& lp) {
++  lp.pwl_blocks_.clear();
++  lp.nonblock_variables_.clear();
++  lp.nonblock_logicals_.clear();
++  lp.block_logicals_.clear();
++  lp.col_block_type_.clear();
++  lp.col_block_idx_.clear();
++  lp.use_blocks_ = false;
++}
++
++enum class Section { kNone, kLeft, kLower, kUpper, kRight, kRemoved, kCons,
++                     kSigma, kTau };
++
++}  // namespace
++
++// Format of the breakpoint file (written by the generator): one block per
++// PWL function, blocks separated by one or more empty lines. A block consists
++// of the sections
++//   EXTREME LEFT, EXTREME LOWER, EXTREME UPPER, EXTREME RIGHT, REMOVED
++//     names of the breakpoint (lambda) columns of the block: the first
++//     breakpoint, the interior vertices of the lower and of the upper chain
++//     of the convex hull, the last breakpoint, and the remaining breakpoints;
++//   CONS
++//     names of the three rows of the block in the order: f row
++//     (sum f(x_j) lambda_j - tau = 0), x row (sum x_j lambda_j - sigma = 0),
++//     convexity row (sum lambda_j = 1);
++//   SIGMA, TAU
++//     name of the argument column sigma and of the function value column tau.
++// Each section header is followed by one name per line; a section may be
++// empty. Names refer to the column and row names of the LP. Unless
++// breakpoint_hull_from_file is set, only the set of breakpoint columns is
++// used and the chains are recomputed from the matrix (computeBlockHulls).
++// The structure is checked against the LP: an error is reported in the log
++// and leaves the LP without block structure.
++HighsStatus readBreakpointsFile(const std::string& filename,
++                             const HighsOptions& options, HighsLp& lp) {
++  const HighsLogOptions& log_options = options.log_options;
++  clearBlockData(lp);
++  auto fail = [&](const std::string& message) {
++    highsLogUser(log_options, HighsLogType::kError,
++                 "readBreakpointsFile: %s\n", message.c_str());
++    clearBlockData(lp);
++    return HighsStatus::kError;
++  };
++  auto in_line = [](const std::string& name, const HighsInt line_num) {
++    return "\"" + name + "\" in line " + std::to_string(line_num);
++  };
++
++  const HighsInt num_col = lp.num_col_;
++  const HighsInt num_row = lp.num_row_;
++  if ((HighsInt)lp.col_names_.size() != num_col ||
++      (HighsInt)lp.row_names_.size() != num_row)
++    return fail("the LP has no names for all columns and rows, which are "
++                "needed to match the file");
++
++  std::ifstream in_file(filename);
++  if (in_file.fail())
++    return fail("cannot open readable file \"" + filename + "\"");
++
++  std::unordered_map<std::string, HighsInt> name_to_index;
++  std::unordered_map<std::string, HighsInt> row_to_index;
++  std::set<HighsInt> nonblock_idx;
++  std::set<HighsInt> nonblock_idx_log;
++  std::set<HighsInt> block_idx_log;
++  // Block that a breakpoint column (a block row) belongs to, -1 for none
++  std::vector<HighsInt> col_owner(num_col, -1);
++  std::vector<HighsInt> row_owner(num_row, -1);
++
++  for (HighsInt i = 0; i < num_col; ++i) {
++    name_to_index[lp.col_names_[i]] = i;
++    nonblock_idx.insert(i);
++    lp.col_block_type_.push_back(VariableType::cNonblock);
++    lp.col_block_idx_.push_back(-1);
++  }
++  for (HighsInt i = 0; i < num_row; ++i) {
++    row_to_index[lp.row_names_[i]] = i;
++    nonblock_idx_log.insert(i + num_col);
++    lp.col_block_type_.push_back(VariableType::cNonblockConstrVar);
++    lp.col_block_idx_.push_back(-1);
++  }
++
++  const std::map<std::string, Section> headers = {
++      {"EXTREME LEFT", Section::kLeft},   {"EXTREME LOWER", Section::kLower},
++      {"EXTREME UPPER", Section::kUpper}, {"EXTREME RIGHT", Section::kRight},
++      {"REMOVED", Section::kRemoved},     {"CONS", Section::kCons},
++      {"SIGMA", Section::kSigma},         {"TAU", Section::kTau}};
++
++  std::string line;
++  HighsInt line_num = 0;
++  PWLBlock* block = nullptr;  // block being read, nullptr between blocks
++  HighsInt b = -1;            // its index
++  Section section = Section::kNone;
++
++  while (std::getline(in_file, line)) {
++    line_num++;
++    if (!line.empty() && line.back() == '\r') line.pop_back();
++
++    // Empty lines end a block; several in a row count as one
++    if (line.empty()) {
++      if (block) block->status = BlockStatus::cInitialized;
++      block = nullptr;
++      section = Section::kNone;
++      continue;
++    }
++
++    auto header = headers.find(line);
++    if (header != headers.end()) {
++      if (!block) {
++        lp.pwl_blocks_.emplace_back();
++        block = &lp.pwl_blocks_.back();
++        b = (HighsInt)lp.pwl_blocks_.size() - 1;
++      }
++      section = header->second;
++      continue;
++    }
++    if (section == Section::kNone)
++      return fail(in_line(line, line_num) + " is not in a section");
++
++    if (section == Section::kCons) {
++      auto it = row_to_index.find(line);
++      if (it == row_to_index.end())
++        return fail("unknown row name " + in_line(line, line_num));
++      const HighsInt iRow = it->second;
++      if (row_owner[iRow] >= 0)
++        return fail("row " + in_line(line, line_num) +
++                    " belongs to more than one block");
++      row_owner[iRow] = b;
++      block->cons_indices.emplace_back(iRow);
++      nonblock_idx_log.erase(iRow + num_col);
++      block_idx_log.insert(iRow + num_col);
++      lp.col_block_type_[iRow + num_col] = VariableType::cBlockConstrVar;
++      continue;
++    }
++
++    auto it = name_to_index.find(line);
++    if (it == name_to_index.end())
++      return fail("unknown column name " + in_line(line, line_num));
++    const HighsInt iCol = it->second;
++
++    if (section == Section::kSigma || section == Section::kTau) {
++      HighsInt& index =
++          section == Section::kSigma ? block->sigma_index : block->tau_index;
++      if (index >= 0)
++        return fail("second SIGMA or TAU column " + in_line(line, line_num));
++      index = iCol;
++      continue;
++    }
++
++    // Breakpoint column
++    if (col_owner[iCol] >= 0 && col_owner[iCol] != b)
++      return fail("column " + in_line(line, line_num) +
++                  " belongs to more than one block");
++    if (col_owner[iCol] < 0) block->bp_cols.push_back(iCol);
++    col_owner[iCol] = b;
++    nonblock_idx.erase(iCol);
++    if (section == Section::kRemoved) {
++      block->removed_indices.emplace_back(iCol);
++      lp.col_block_type_[iCol] = VariableType::cRemoved;
++      lp.col_block_idx_[iCol] = -2;
++      continue;
++    }
++    lp.col_block_type_[iCol] = VariableType::cExtreme;
++    lp.col_block_idx_[iCol] = b;
++    if (section != Section::kUpper)
++      block->extreme_indices_lower.emplace_back(iCol);
++    if (section != Section::kLower)
++      block->extreme_indices_upper.emplace_back(iCol);
++  }
++  if (block) block->status = BlockStatus::cInitialized;
++  if (lp.pwl_blocks_.empty())
++    return fail("no block in \"" + filename + "\"");
++
++  // Check every block against the LP. The block pricing assumes that the
++  // breakpoint columns have cost 0, bounds [0, inf) and entries only in the
++  // three rows of their block, with the same entry in the convexity row.
++  lp.ensureColwise();
++  const HighsSparseMatrix& a = lp.a_matrix_;
++  for (HighsInt k = 0; k < (HighsInt)lp.pwl_blocks_.size(); k++) {
++    PWLBlock& blk = lp.pwl_blocks_[k];
++    const std::string where =
++        "block " + std::to_string(k + 1) +
++        (blk.bp_cols.empty()
++             ? std::string()
++             : " (column " + lp.col_names_[blk.bp_cols.front()] + ")");
++    if (blk.bp_cols.size() < 2)
++      return fail(where + " has fewer than two breakpoint columns");
++    if (blk.cons_indices.size() != 3)
++      return fail(where + " does not have exactly three CONS rows");
++    if (blk.sigma_index < 0 || blk.tau_index < 0)
++      return fail(where + " lacks its SIGMA or TAU column");
++    if (blk.sigma_index == blk.tau_index || col_owner[blk.sigma_index] >= 0 ||
++        col_owner[blk.tau_index] >= 0)
++      return fail(where + ": SIGMA and TAU must be two columns that are not "
++                  "breakpoint columns");
++    const HighsInt f_row = blk.cons_indices[0];
++    const HighsInt x_row = blk.cons_indices[1];
++    const HighsInt c_row = blk.cons_indices[2];
++    if (blk.get_coef(a, blk.tau_index, f_row) == 0.0 ||
++        blk.get_coef(a, blk.sigma_index, x_row) == 0.0)
++      return fail(where + ": TAU must have an entry in the first CONS row "
++                  "and SIGMA in the second");
++    double c_coef = 0.0;
++    for (HighsInt iCol : blk.bp_cols) {
++      const std::string col = "breakpoint column " + lp.col_names_[iCol] +
++                              " of block " + std::to_string(k + 1);
++      if (lp.col_cost_[iCol] != 0.0) return fail(col + " has a nonzero cost");
++      if (lp.col_lower_[iCol] != 0.0 ||
++          lp.col_upper_[iCol] < options.infinite_bound)
++        return fail(col + " does not have the bounds [0, inf)");
++      for (HighsInt iEl = a.start_[iCol]; iEl < a.start_[iCol + 1]; iEl++) {
++        const HighsInt iRow = a.index_[iEl];
++        if (iRow != f_row && iRow != x_row && iRow != c_row)
++          return fail(col + " has an entry outside the CONS rows of its "
++                      "block");
++      }
++      const double coef = blk.get_coef(a, iCol, c_row);
++      if (coef == 0.0 || (c_coef != 0.0 && coef != c_coef))
++        return fail(col + " does not have the same nonzero entry in the "
++                    "third CONS row as the other columns of its block");
++      c_coef = coef;
++    }
++    if (options.breakpoint_hull_from_file &&
++        (blk.extreme_indices_lower.size() < 2 ||
++         blk.extreme_indices_upper.size() < 2 ||
++         blk.extreme_indices_lower.front() !=
++             blk.extreme_indices_upper.front() ||
++         blk.extreme_indices_lower.back() != blk.extreme_indices_upper.back()))
++      return fail(where + ": the chains of the file must start and end at "
++                  "the same two columns");
++  }
++
++  lp.use_blocks_ = true;
++  std::vector<HighsInt> tmp(nonblock_idx.begin(), nonblock_idx.end());
++  std::vector<HighsInt> tmp_log(nonblock_idx_log.begin(), nonblock_idx_log.end());
++  std::vector<HighsInt> tmp_log_block(block_idx_log.begin(), block_idx_log.end());
++  lp.nonblock_variables_ = tmp;
++  lp.nonblock_logicals_ = tmp_log;
++  lp.block_logicals_ = tmp_log_block;
++
++  // Unless the chains are taken from the file, computeBlockHulls sets the
++  // chains and the block descriptors at the start of the run clock.
++  if (!options.breakpoint_hull_from_file) return HighsStatus::kOk;
++
++  for (PWLBlock& blk : lp.pwl_blocks_) {
++    blk.set_r_val(lp.a_matrix_);
++    blk.set_inc(lp.a_matrix_);
++    blk.set_coef(lp.a_matrix_);
++  }
++
++  return HighsStatus::kOk;
++}
++
++HighsStatus computeBlockHulls(const HighsOptions& options, HighsLp& lp,
++                              const bool use_chains) {
++  using Clock = std::chrono::steady_clock;
++  const HighsInt num_block = (HighsInt)lp.pwl_blocks_.size();
++  HighsInt num_bp = 0;
++  HighsInt num_scattered = 0;  // columns not contiguous: sorted by index
++  HighsInt num_reversed = 0;   // given in decreasing x: reversed, O(n)
++  HighsInt num_merged = 0;     // several increasing runs: merged
++  HighsInt max_runs = 1;       // most increasing runs in one block
++  HighsInt num_equal_x = 0;    // two breakpoints with the same x
++
++  // 1. Order. The breakpoints of a PWL function are given in increasing x
++  // and the generator writes the lambda columns of a block in this order.
++  // HiGHS numbers the columns of an LP file by first appearance, and a
++  // column whose f (or x) coefficient is zero is missing from the f (x) row,
++  // so in index order the block is a few increasing runs: the columns with
++  // f != 0, then those with f = 0 and x != 0, then any with both zero. Place
++  // the columns by index (O(n) when they are contiguous), read x and f from
++  // the matrix HiGHS has read, split into maximal runs of increasing x in
++  // O(n) and merge the r runs pairwise (natural merge sort, O(n log r), so
++  // linear for a bounded number of runs; correct for any order). Ties in x
++  // are ordered by f, as convex_hull() in the generator does.
++  std::vector<std::vector<HighsInt>> cols(num_block);
++  std::vector<std::vector<double>> xs(num_block), fs(num_block);
++  const auto order_start = Clock::now();
++  for (HighsInt b = 0; b < num_block; b++) {
++    PWLBlock& block = lp.pwl_blocks_[b];
++    std::vector<HighsInt>& col = cols[b];
++    const HighsInt n = (HighsInt)block.bp_cols.size();
++    num_bp += n;
++    bool by_index = n > 0;
++    if (by_index) {
++      const auto mm =
++          std::minmax_element(block.bp_cols.begin(), block.bp_cols.end());
++      const HighsInt lo = *mm.first;
++      by_index = *mm.second - lo + 1 == n;
++      if (by_index) {
++        col.assign(n, -1);
++        for (HighsInt c : block.bp_cols) {
++          if (col[c - lo] >= 0) {
++            by_index = false;
++            break;
++          }
++          col[c - lo] = c;
++        }
++      }
++    }
++    if (!by_index) {
++      col = block.bp_cols;
++      std::sort(col.begin(), col.end());
++      num_scattered++;
++    }
++    std::vector<double>& x = xs[b];
++    std::vector<double>& f = fs[b];
++    x.resize(n);
++    f.resize(n);
++    for (HighsInt k = 0; k < n; k++) {
++      f[k] = block.get_coef(lp.a_matrix_, col[k], block.cons_indices[0]);
++      x[k] = block.get_coef(lp.a_matrix_, col[k], block.cons_indices[1]);
++    }
++    // Maximal runs of strictly increasing x
++    std::vector<HighsInt> bound{0};
++    bool decreasing = n > 1;
++    for (HighsInt k = 1; k < n; k++) {
++      if (!(x[k - 1] < x[k])) bound.push_back(k);
++      if (!(x[k - 1] > x[k])) decreasing = false;
++    }
++    bound.push_back(n);
++    const HighsInt runs = (HighsInt)bound.size() - 1;
++    if (runs <= 1) continue;
++    if (decreasing) {
++      std::reverse(col.begin(), col.end());
++      std::reverse(x.begin(), x.end());
++      std::reverse(f.begin(), f.end());
++      num_reversed++;
++      continue;
++    }
++    num_merged++;
++    max_runs = std::max(max_runs, runs);
++    std::vector<HighsInt> perm(n);
++    std::iota(perm.begin(), perm.end(), 0);
++    auto less = [&](HighsInt i, HighsInt j) {
++      return x[i] < x[j] || (x[i] == x[j] && f[i] < f[j]);
++    };
++    // Every run is strictly increasing in x, hence sorted for less, as the
++    // merge of two runs requires.
++    while (bound.size() > 2) {
++      std::vector<HighsInt> next{0};
++      for (size_t r = 0; r + 1 < bound.size(); r += 2) {
++        if (r + 2 < bound.size()) {
++          std::inplace_merge(perm.begin() + bound[r], perm.begin() + bound[r + 1],
++                             perm.begin() + bound[r + 2], less);
++          next.push_back(bound[r + 2]);
++        } else {
++          next.push_back(bound[r + 1]);
++        }
++      }
++      bound.swap(next);
++    }
++    std::vector<HighsInt> col2(n);
++    std::vector<double> x2(n), f2(n);
++    for (HighsInt k = 0; k < n; k++) {
++      col2[k] = col[perm[k]];
++      x2[k] = x[perm[k]];
++      f2[k] = f[perm[k]];
++    }
++    col.swap(col2);
++    x.swap(x2);
++    f.swap(f2);
++    for (HighsInt k = 0; k + 1 < n; k++)
++      if (x[k] == x[k + 1]) {
++        num_equal_x++;
++        break;
++      }
++  }
++  const double order_time =
++      std::chrono::duration<double>(Clock::now() - order_start).count();
++
++  // 2. Lower and upper chain by Andrew's monotone chain, both in increasing
++  // x; collinear points are dropped (cross <= 0), as in the generator. The
++  // chains hold positions in cols[b].
++  std::vector<std::vector<HighsInt>> lower(num_block), upper(num_block);
++  const auto chain_start = Clock::now();
++  for (HighsInt b = 0; b < num_block; b++) {
++    const std::vector<double>& x = xs[b];
++    const std::vector<double>& f = fs[b];
++    const HighsInt n = (HighsInt)x.size();
++    auto cross = [&](HighsInt o, HighsInt a, HighsInt c) {
++      return (x[a] - x[o]) * (f[c] - f[o]) - (f[a] - f[o]) * (x[c] - x[o]);
++    };
++    std::vector<HighsInt>& lo = lower[b];
++    lo.reserve(n);
++    for (HighsInt k = 0; k < n; k++) {
++      while (lo.size() >= 2 && cross(lo[lo.size() - 2], lo.back(), k) <= 0)
++        lo.pop_back();
++      lo.push_back(k);
++    }
++    std::vector<HighsInt>& up = upper[b];
++    up.reserve(n);
++    for (HighsInt k = n; k-- > 0;) {
++      while (up.size() >= 2 && cross(up[up.size() - 2], up.back(), k) <= 0)
++        up.pop_back();
++      up.push_back(k);
++    }
++    std::reverse(up.begin(), up.end());
++  }
++  const double chain_time =
++      std::chrono::duration<double>(Clock::now() - chain_start).count();
++
++  // 3. Compare with the chains of the breakpoint file (column indices). If
++  // the f row carries -f, lower and upper chain are swapped; counted apart.
++  HighsInt num_mismatch = 0;
++  HighsInt num_swapped = 0;
++  HighsInt num_chain_pts = 0;
++  HighsInt num_file_pts = 0;
++  for (HighsInt b = 0; b < num_block; b++) {
++    const PWLBlock& block = lp.pwl_blocks_[b];
++    std::vector<HighsInt> lo, up;
++    for (HighsInt t : lower[b]) lo.push_back(cols[b][t]);
++    for (HighsInt t : upper[b]) up.push_back(cols[b][t]);
++    num_chain_pts += (HighsInt)(lo.size() + up.size());
++    num_file_pts += (HighsInt)(block.extreme_indices_lower.size() +
++                               block.extreme_indices_upper.size());
++    const bool same = lo == block.extreme_indices_lower &&
++                      up == block.extreme_indices_upper;
++    const bool swapped = lo == block.extreme_indices_upper &&
++                         up == block.extreme_indices_lower;
++    if (!same && swapped) num_swapped++;
++    if (!same && !swapped) num_mismatch++;
++  }
++
++  // 4. Use the computed chains: chain columns become extreme, all other
++  // columns of the block removed; then the block descriptors are set from the
++  // matrix (and recomputed after scaling in HEkk::initialiseForSolve).
++  HighsInt num_bad = 0;
++  if (use_chains) {
++    for (HighsInt b = 0; b < num_block; b++) {
++      PWLBlock& block = lp.pwl_blocks_[b];
++      const std::vector<HighsInt>& col = cols[b];
++      const HighsInt n = (HighsInt)col.size();
++      if (n < 2) {
++        num_bad++;
++        continue;
++      }
++      std::vector<char> on_chain(n, 0);
++      block.extreme_indices_lower.clear();
++      block.extreme_indices_upper.clear();
++      block.removed_indices.clear();
++      for (HighsInt t : lower[b]) {
++        block.extreme_indices_lower.push_back(col[t]);
++        on_chain[t] = 1;
++      }
++      for (HighsInt t : upper[b]) {
++        block.extreme_indices_upper.push_back(col[t]);
++        on_chain[t] = 1;
++      }
++      for (HighsInt t = 0; t < n; t++) {
++        if (on_chain[t]) {
++          lp.col_block_type_[col[t]] = VariableType::cExtreme;
++          lp.col_block_idx_[col[t]] = b;
++        } else {
++          block.removed_indices.push_back(col[t]);
++          lp.col_block_type_[col[t]] = VariableType::cRemoved;
++          lp.col_block_idx_[col[t]] = -2;
++        }
++      }
++      block.set_r_val(lp.a_matrix_);
++      block.set_inc(lp.a_matrix_);
++      block.set_coef(lp.a_matrix_);
++    }
++  }
++
++  // Own prefix "Block hull", so that no parser of "Breakpoint file read time"
++  // picks it up. The solve scripts parse the first two lines, so keep
++  // their format; "sort" is the ordering step 1.
++  highsLogUser(options.log_options, HighsLogType::kInfo,
++               "Block hull time: %.6f (sort %.6f, chains %.6f), blocks %d, "
++               "breakpoints %d\n",
++               order_time + chain_time, order_time, chain_time, (int)num_block,
++               (int)num_bp);
++  highsLogUser(options.log_options, HighsLogType::kInfo,
++               "Block hull check: %d of %d blocks differ from the breakpoint "
++               "file, chain points %d (file %d)\n",
++               (int)num_mismatch, (int)num_block, (int)num_chain_pts,
++               (int)num_file_pts);
++  highsLogUser(options.log_options, HighsLogType::kInfo,
++               "Block hull order: %d blocks with scattered columns, %d "
++               "reversed, %d merged (at most %d runs), %d with equal x, %d "
++               "swapped against the file; chains %s\n",
++               (int)num_scattered, (int)num_reversed, (int)num_merged,
++               (int)max_runs, (int)num_equal_x, (int)num_swapped,
++               use_chains ? "computed" : "from file");
++  if (num_bad) {
++    highsLogUser(options.log_options, HighsLogType::kError,
++                 "Block hull: %d blocks with fewer than two breakpoints\n",
++                 (int)num_bad);
++    return HighsStatus::kError;
++  }
++  return HighsStatus::kOk;
++}
++
++}
+--- /dev/null
++++ b/highs/custom/CReadBreakpoints.h
+@@ -0,0 +1,21 @@
++// TRICERATOPS: new file, not part of HiGHS 1.13.1
++#include "lp_data/HighsLp.h"
++#include "lp_data/HighsStatus.h"
++
++namespace Custom {
++
++HighsStatus readBreakpointsFile(const std::string& filename,
++                             const HighsOptions& options, HighsLp& lp);
++
++// Lower and upper chain of every block from its breakpoint columns
++// (PWLBlock::bp_cols) and their x and f coefficients in lp.a_matrix_: order
++// by increasing x (checked in O(n), sorted only if the check fails), then
++// Andrew's monotone chain. Logs the time and compares the chains with those
++// of the breakpoint file. With use_chains, sets the chains, the removed
++// columns, col_block_type_/col_block_idx_ and the block descriptors in lp;
++// otherwise (breakpoint_hull_from_file) it only measures. Called at the start
++// of the run clock (Highs::optimizeModel), so the time is part of the run time.
++HighsStatus computeBlockHulls(const HighsOptions& options, HighsLp& lp,
++                              const bool use_chains);
++
++}
+\ No newline at end of file
+--- /dev/null
++++ b/highs/custom/CStatus.h
+@@ -0,0 +1,6 @@
++// TRICERATOPS: new file, not part of HiGHS 1.13.1
++namespace Custom{
++
++enum class BlockStatus {cError = -5, cInitialized = -1, cOneBlock = 1, cTwoBlock = 2, cThreeBlock = 3 };
++enum class VariableType {cExtreme = 1, cRemoved = 2, cNonblock = 3, cNonblockConstrVar = 4, cBlockConstrVar = 5};
++}
+--- /dev/null
++++ b/highs/custom/PWLStructure.cpp
+@@ -0,0 +1,213 @@
++// TRICERATOPS: new file, not part of HiGHS 1.13.1
++#include "custom/PWLStructure.h"
++#include <cassert>
++#include <algorithm>   
++
++namespace Custom {
++    HighsStatus PWLBlock::add_basis_index(HighsInt new_idx){
++        assert(this->status != BlockStatus::cThreeBlock);
++        if (this->basis_index1 == -1){
++            assert(this->basis_index2 == -1 && this->basis_index3 == -1);
++            this->basis_index1 = new_idx;
++            this->status = BlockStatus::cOneBlock;
++        } else if (this->basis_index2 == -1){
++            assert(this->basis_index3 == -1);
++            this->basis_index2 = new_idx;
++            this->y_cache_lower = -1;
++            this->y_cache_upper = -1;
++            this->status = BlockStatus::cTwoBlock;
++        } else if (this->basis_index3 == -1){
++            this->basis_index3 = new_idx;
++            this->status = BlockStatus::cThreeBlock;
++        } else {
++            this->status = BlockStatus::cError;
++            return HighsStatus::kError;
++        }
++        return HighsStatus::kOk;
++    }
++
++    HighsStatus PWLBlock::remove_basis_index(HighsInt out_idx){
++        if (basis_index1 == out_idx) {
++            this->basis_index1 = this->basis_index2;
++            this->basis_index2 = this->basis_index3;
++            this->basis_index3 = -1;
++        } else if (basis_index2 == out_idx) {
++            this->basis_index2 = this->basis_index3;
++            this->basis_index3 = -1;
++        } else if (this->basis_index3 == out_idx) {
++            this->basis_index3 = -1;
++        } else {
++            this->status = BlockStatus::cError;
++            assert(false);
++            return HighsStatus::kError;
++        }
++
++        if (this->basis_index1 == -1) {
++            assert(this->basis_index2 == -1);
++            assert(this->basis_index3 == -1);
++            this->status = BlockStatus::cError;
++            assert(false);
++            return HighsStatus::kError;
++        } else if (this->basis_index2 == -1) {
++            assert(this->basis_index3 == -1);
++            this->status = BlockStatus::cOneBlock;
++        } else if (basis_index3 == -1) {
++            this->y_cache_lower = -1;
++            this->y_cache_upper = -1;
++            this->status = BlockStatus::cTwoBlock;
++        } else {
++            this->status = BlockStatus::cThreeBlock;
++        }
++
++        return HighsStatus::kOk;
++    }
++
++    
++    HighsStatus PWLBlock::clear_basis(){
++        this->status = BlockStatus::cInitialized;
++        this->basis_index1 = -1;
++        this->basis_index2 = -1;
++        this->basis_index3 = -1;
++        return HighsStatus::kOk;
++    }
++
++    double PWLBlock::get_coef(const HighsSparseMatrix& a_matrix, HighsInt col, HighsInt row) {
++        for (HighsInt iEl = a_matrix.start_[col]; iEl < a_matrix.start_[col+1]; iEl++){
++            if (a_matrix.index_[iEl] == row) return a_matrix.value_[iEl];
++        }
++        return 0.0;
++    }
++
++    HighsStatus PWLBlock::set_r_val(const HighsSparseMatrix& a_matrix){
++        // Recomputed after scaling (HEkk::initialiseForSolve)
++        this->r_val = -1;
++        for(HighsInt use_col : this->extreme_indices_lower){
++            double value1 = 0.0;
++            for (HighsInt cnt = 0; cnt < 3; cnt++){
++                double tmp = get_coef(a_matrix, use_col, cons_indices[cnt]);
++                value1 += tmp * tmp;
++            }
++            if(value1 > this->r_val) this->r_val = value1;
++        }
++        for(HighsInt use_col : this->extreme_indices_upper){
++            double value1 = 0.0;
++            for (HighsInt cnt = 0; cnt < 3; cnt++){
++                double tmp = get_coef(a_matrix, use_col, cons_indices[cnt]);
++                value1 += tmp * tmp;
++            }
++            if(value1 > this->r_val) this->r_val = value1;
++        }
++        return HighsStatus::kOk;
++    }
++    
++    HighsStatus PWLBlock::set_inc(const HighsSparseMatrix& a_matrix){
++        // Recomputed after scaling (HEkk::initialiseForSolve)
++        this->inc_lower.clear();
++        this->inc_upper.clear();
++        for(size_t i = 0; i < this->extreme_indices_lower.size() - 1; i++){
++            HighsInt ex_idx_0 = this->extreme_indices_lower[i];
++            HighsInt ex_idx_1 = this->extreme_indices_lower[i+1];
++            double val_0 = get_coef(a_matrix, ex_idx_1, cons_indices[0]) - get_coef(a_matrix, ex_idx_0, cons_indices[0]);
++            double val_1 = get_coef(a_matrix, ex_idx_1, cons_indices[1]) - get_coef(a_matrix, ex_idx_0, cons_indices[1]);
++            assert (val_1 > 0);
++            this->inc_lower.emplace_back(val_0, val_1);
++        }
++        for(size_t i = 0; i < this->extreme_indices_upper.size() - 1; i++){
++            HighsInt ex_idx_0 = this->extreme_indices_upper[i];
++            HighsInt ex_idx_1 = this->extreme_indices_upper[i+1];
++            double val_0 = get_coef(a_matrix, ex_idx_1, cons_indices[0]) - get_coef(a_matrix, ex_idx_0, cons_indices[0]);
++            double val_1 = get_coef(a_matrix, ex_idx_1, cons_indices[1]) - get_coef(a_matrix, ex_idx_0, cons_indices[1]);
++            assert (val_1 > 0);
++            this->inc_upper.emplace_back(val_0, val_1);
++        }
++        return HighsStatus::kOk;
++    }
++
++
++    HighsStatus PWLBlock::set_coef(const HighsSparseMatrix& a_matrix){
++        all_cols.clear();
++        coef_f.clear();
++        coef_x.clear();
++        coef_c.clear();
++        auto add = [&](HighsInt iCol){
++            all_cols.push_back(iCol);
++            coef_f.push_back(get_coef(a_matrix, iCol, cons_indices[0]));
++            coef_x.push_back(get_coef(a_matrix, iCol, cons_indices[1]));
++            coef_c.push_back(get_coef(a_matrix, iCol, cons_indices[2]));
++        };
++        for (HighsInt iCol : extreme_indices_lower) add(iCol);
++        for (size_t t = 1; t + 1 < extreme_indices_upper.size(); t++) add(extreme_indices_upper[t]);
++        for (HighsInt iCol : removed_indices) add(iCol);
++        return HighsStatus::kOk;
++    }
++
++    // Reduced costs of all lambda columns: y^T a_j over the three block rows,
++    // as in get_yta_flo, and 0 for basic columns. Basic status is taken from
++    // nonbasic_flag, since basis_index* are not maintained by the dual simplex.
++    void PWLBlock::eval_work_dual(std::vector<double>& work_dual,
++                                  const std::vector<int8_t>& nonbasic_flag) const {
++        const double yf = y_block[0], yx = y_block[1], yc = y_block[2];
++        const HighsInt n = (HighsInt) all_cols.size();
++        for (HighsInt t = 0; t < n; t++) {
++            const HighsInt iCol = all_cols[t];
++            work_dual[iCol] = nonbasic_flag[iCol]
++                ? yf * coef_f[t] + yx * coef_x[t] + yc * coef_c[t] : 0.0;
++        }
++    }
++
++    // Pivotal-row entries of all nonbasic lambda columns, as in get_alpha_row_flo.
++    void PWLBlock::eval_alpha_row(HVector& row_ap,
++                                  const std::vector<int8_t>& nonbasic_flag) const {
++        const double uf = y_block_unit[0], ux = y_block_unit[1], uc = y_block_unit[2];
++        const HighsInt n = (HighsInt) all_cols.size();
++        for (HighsInt t = 0; t < n; t++) {
++            const HighsInt iCol = all_cols[t];
++            if (!nonbasic_flag[iCol]) continue;
++            const double alpha = uf * coef_f[t] + ux * coef_x[t] + uc * coef_c[t];
++            if (fabs(alpha) < kHighsTiny) continue;
++            row_ap.array[iCol] = alpha;
++            row_ap.index[row_ap.count++] = iCol;
++        }
++    }
++
++    double PWLBlock::get_work_dual_flo(const HighsInt idx, const HighsSparseMatrix& a_matrix, const SimplexBasis& basis) {
++        if (basis.nonbasicFlag_[idx] == false) {
++            return 0.0;
++        }
++        else {
++            return get_yta_flo(idx, a_matrix);
++        }
++    }
++
++    double PWLBlock::get_yta_flo(const HighsInt idx, const HighsSparseMatrix& a_matrix) {
++        double value = 0.0;
++        for (HighsInt iEl = a_matrix.start_[idx]; iEl < a_matrix.start_[idx+1]; iEl++){
++            HighsInt ln_idx = a_matrix.index_[iEl];
++            HighsInt y_idx = 0;
++            for (HighsInt cnt = 0; cnt < 3; cnt++) {
++                if (this->cons_indices[cnt] == ln_idx) {
++                    y_idx = cnt;
++                    break;
++                }
++            }
++            value += y_block[y_idx] * a_matrix.value_[iEl];
++        }
++        return value;
++    }
++
++    double PWLBlock::get_alpha_row_flo(const HighsInt idx, const HighsSparseMatrix& a_matrix) {
++        double value = 0.0;
++        for (HighsInt iEl = a_matrix.start_[idx]; iEl < a_matrix.start_[idx+1]; iEl++){
++            HighsInt ln_idx = a_matrix.index_[iEl];
++            HighsInt y_idx = 0;
++            for (HighsInt cnt = 0; cnt < 3; cnt++) {
++                if (this->cons_indices[cnt] == ln_idx) {
++                    y_idx = cnt;
++                    break;
++                }
++            }
++            value += y_block_unit[y_idx] * a_matrix.value_[iEl];
++        }
++        return value;
++    }
++}
+\ No newline at end of file
+--- /dev/null
++++ b/highs/custom/PWLStructure.h
+@@ -0,0 +1,68 @@
++// TRICERATOPS: new file, not part of HiGHS 1.13.1
++#include <vector>
++#include <string>
++#include "custom/CStatus.h"
++#include "lp_data/HighsStatus.h"
++#include "simplex/SimplexStruct.h"
++#include "util/HVector.h"
++#include "util/HighsSparseMatrix.h"
++
++
++
++namespace Custom {
++
++struct PWLBlock {
++    std::vector<HighsInt> extreme_indices_lower;
++    std::vector<HighsInt> extreme_indices_upper;
++    std::vector<std::tuple<double, double>> inc_lower;
++    std::vector<std::tuple<double, double>> inc_upper;
++    
++    HighsInt y_cache_lower = -1;
++    HighsInt y_cache_upper = -1;
++
++    std::vector<HighsInt> removed_indices;
++    // All breakpoint (lambda) columns of the block as listed in the
++    // breakpoint file, each once, in file order. Unless
++    // breakpoint_hull_from_file is set, the chains above are computed from
++    // these columns by computeBlockHulls at the start of the run clock.
++    std::vector<HighsInt> bp_cols;
++    std::vector<HighsInt> cons_indices;
++    HighsInt sigma_index = -1;
++    HighsInt tau_index = -1;
++    BlockStatus status = BlockStatus::cError;
++    HighsInt basis_index1 = -1;
++    HighsInt basis_index2 = -1;
++    HighsInt basis_index3 = -1;
++
++    std::vector<double> y_block{0.0, 0.0, 0.0};
++    std::vector<double> y_block_unit{0.0, 0.0, 0.0};
++    std::vector<double> y_block_feas{0.0, 0.0, 0.0};
++    
++    double r_val = -1;
++
++    // All lambda columns of the block (lower chain, interior of the upper
++    // chain, removed columns) with their coefficients in the three block rows
++    // cons_indices[0..2]; used for full evaluations of reduced costs and of
++    // the pivotal row. Filled by set_coef.
++    std::vector<HighsInt> all_cols;
++    std::vector<double> coef_f;
++    std::vector<double> coef_x;
++    std::vector<double> coef_c;
++    
++    HighsStatus add_basis_index(HighsInt);
++    HighsStatus remove_basis_index(HighsInt);
++    HighsStatus clear_basis();
++    double get_coef(const HighsSparseMatrix&, HighsInt, HighsInt);
++    HighsStatus set_r_val(const HighsSparseMatrix&);
++    HighsStatus set_inc(const HighsSparseMatrix&);
++    HighsStatus set_coef(const HighsSparseMatrix&);
++    void eval_work_dual(std::vector<double>&, const std::vector<int8_t>&) const;
++    void eval_alpha_row(HVector&, const std::vector<int8_t>&) const;
++    double get_work_dual_flo(const HighsInt, const HighsSparseMatrix&, const SimplexBasis&);
++    double get_yta_flo(const HighsInt, const HighsSparseMatrix&);
++    double get_alpha_row_flo(const HighsInt, const HighsSparseMatrix&);
++    
++    
++};
++
++}
+\ No newline at end of file
+--- a/highs/highs_bindings.cpp
++++ b/highs/highs_bindings.cpp
+@@ -1249,6 +1249,10 @@
+                      &HighsOptions::simplex_dual_edge_weight_strategy)
+       .def_readwrite("simplex_primal_edge_weight_strategy",
+                      &HighsOptions::simplex_primal_edge_weight_strategy)
++      // TRICERATOPS begin
++      .def_readwrite("simplex_primal_correction_strategy",
++                     &HighsOptions::simplex_primal_correction_strategy)
++      // TRICERATOPS end
+       .def_readwrite("simplex_iteration_limit",
+                      &HighsOptions::simplex_iteration_limit)
+       .def_readwrite("simplex_update_limit",
+--- a/highs/io/HighsIO.cpp
++++ b/highs/io/HighsIO.cpp
+@@ -23,7 +23,8 @@
+   const std::string githash_text =
+       log_githash ? " (git hash: " + githash_string + ")" : "";
+   highsLogUser(log_options, HighsLogType::kInfo,
+-               "Running HiGHS %d.%d.%d%s: %s\n", (int)HIGHS_VERSION_MAJOR,
++               "Running HiGHS %d.%d.%d%s + TRICERATOPS: %s\n",  // TRICERATOPS
++               (int)HIGHS_VERSION_MAJOR,
+                (int)HIGHS_VERSION_MINOR, (int)HIGHS_VERSION_PATCH,
+                githash_text.c_str(), kHighsCopyrightStatement.c_str());
+ 
+--- a/highs/lp_data/HConst.h
++++ b/highs/lp_data/HConst.h
+@@ -30,6 +30,7 @@
+ const double kHighsInf = std::numeric_limits<double>::infinity();
+ const double kHighsUndefined = kHighsInf;
+ const double kHighsTiny = 1e-14;
++const double customHighsTiny = 1e-10;  // TRICERATOPS
+ const double kHighsMacheps = std::ldexp(1, -52);
+ const double kHighsZero = 1e-50;
+ const std::string kHighsOffString = "off";
+--- a/highs/lp_data/Highs.cpp
++++ b/highs/lp_data/Highs.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <chrono>  // TRICERATOPS
+ #include <csignal>
+ #include <functional>
+ #include <iostream>
+@@ -938,6 +939,38 @@
+     status = this->readBasis(this->options_.read_basis_file);
+   if (this->options_.write_model_file != "")
+     status = this->writeModel(this->options_.write_model_file);
++  // TRICERATOPS begin
++  if (this->options_.breakpoint_file != ""){
++    // The blocks refer to the columns and rows of the LP as read, which
++    // presolve would change, so the block structure needs presolve=off;
++    // "choose" is switched off, "on" is an error
++    if (this->options_.presolve == kHighsOnString) {
++      highsLogUser(options_.log_options, HighsLogType::kError,
++                   "breakpoint_file requires presolve=off\n");
++      return HighsStatus::kError;
++    }
++    if (this->options_.presolve != kHighsOffString) {
++      highsLogUser(options_.log_options, HighsLogType::kWarning,
++                   "breakpoint_file: presolve switched off\n");
++      this->options_.presolve = kHighsOffString;
++    }
++    // Reading the breakpoint file and setting up the blocks happens
++    // before the run clock starts; log its wall time separately
++    const auto read_start = std::chrono::steady_clock::now();
++    status = this->readBreakpoints(this->options_.breakpoint_file);
++    const double read_time = std::chrono::duration<double>(
++        std::chrono::steady_clock::now() - read_start).count();
++    highsLogUser(options_.log_options, HighsLogType::kInfo,
++                 "Breakpoint file read time: %.6f\n", read_time);
++    // The chains of the blocks are computed at the start of the run
++    // clock (optimizeModel). With breakpoint_hull_from_file the chains of the
++    // file are used and the hull is only timed and checked there.
++    if (status == HighsStatus::kOk) {
++      this->block_hulls_pending_ = true;
++      this->options_.use_block_structure = true;
++    }
++  }
++  // TRICERATOPS end
+ 
+   if (status != HighsStatus::kOk) return status;
+ 
+@@ -1147,6 +1180,17 @@
+   }
+   // Ensure that the LP (and any simplex LP) has the matrix column-wise
+   model_.lp_.ensureColwise();
++  // TRICERATOPS begin
++  // Lower and upper chains of the blocks, inside the run clock and
++  // before scaling, from the matrix as HiGHS has read it
++  if (block_hulls_pending_) {
++    block_hulls_pending_ = false;
++    if (Custom::computeBlockHulls(options_, model_.lp_,
++                                  !options_.breakpoint_hull_from_file) !=
++        HighsStatus::kOk)
++      return returnFromOptimizeModel(HighsStatus::kError, undo_mods);
++  }
++  // TRICERATOPS end
+   // Ensure that the matrix has no large values
+   if (model_.lp_.a_matrix_.hasLargeValue(options_.large_matrix_value)) {
+     highsLogUser(options_.log_options, HighsLogType::kError,
+@@ -3492,6 +3536,12 @@
+                           style);
+ }
+ 
++// TRICERATOPS begin
++HighsStatus Highs::readBreakpoints(const std::string& filename){
++  return Custom::readBreakpointsFile(filename, options_, model_.lp_);
++}
++
++// TRICERATOPS end
+ HighsStatus Highs::assessPrimalSolution(bool& valid, bool& integral,
+                                         bool& feasible) const {
+   return assessLpPrimalSolution("", options_, model_.lp_, solution_, valid,
+@@ -4842,6 +4892,17 @@
+     double run_time = timer_.read();
+     highsLogUser(log_options, HighsLogType::kInfo,
+                  "HiGHS run time      : %13.2f\n", run_time);
++    // TRICERATOPS begin
++    // Split of the run time. Everything outside iterate(),
++    // rebuild() and the dual clean-up of the primal simplex is setup and
++    // teardown
++    highsLogUser(log_options, HighsLogType::kInfo,
++                 "Primal time split   : run %.6f iterate %.6f rebuild %.6f "
++                 "cleanup %.6f\n",
++                 run_time, ekk_instance_.primal_iterate_time_,
++                 ekk_instance_.primal_rebuild_time_,
++                 ekk_instance_.primal_cleanup_time_);
++    // TRICERATOPS end
+   }
+ }
+ 
+--- a/highs/lp_data/HighsLp.cpp
++++ b/highs/lp_data/HighsLp.cpp
+@@ -491,6 +491,37 @@
+   this->mods_.clear();
+ }
+ 
++// TRICERATOPS begin
++void HighsLp::priceByColumnWithLp(const bool quad_precision,
++                                      HVector& result, const HVector& column, HighsSimplexInfo& info,
++                                      const HighsInt debug_report) {
++  // Column-wise PRICE over the non-block columns only: result is the
++  // pivotal row row_ap, column is row_ep from the preceding BTRAN.
++  assert(this->a_matrix_.isColwise());
++  if (debug_report >= kDebugReportAll)
++    printf("\nHighsLp::priceByColumnWithLp:\n");
++  result.count = 0;
++  for (HighsInt iCol : this->nonblock_variables_) {
++    double value = 0;
++    if (quad_precision) {
++      HighsCDouble quad_value = 0.0;
++      for (HighsInt iEl = this->a_matrix_.start_[iCol]; iEl < this->a_matrix_.start_[iCol + 1];
++           iEl++)
++        quad_value += column.array[this->a_matrix_.index_[iEl]] * this->a_matrix_.value_[iEl];
++      value = (double)quad_value;
++    } else {
++      for (HighsInt iEl = this->a_matrix_.start_[iCol]; iEl < this->a_matrix_.start_[iCol + 1];
++           iEl++)
++        value += column.array[this->a_matrix_.index_[iEl]] * this->a_matrix_.value_[iEl];
++    }
++    if (fabs(value) > kHighsTiny) {
++      result.array[iCol] = value;
++      result.index[result.count++] = iCol;
++    }
++  }
++}
++
++// TRICERATOPS end
+ void HighsLpMods::clear() {
+   this->save_non_semi_variable_index.clear();
+   this->save_inconsistent_semi_variable_index.clear();
+@@ -562,3 +593,5 @@
+ }
+ 
+ void HighsNameHash::clear() { this->name2index.clear(); }
++
++
+--- a/highs/lp_data/HighsLp.h
++++ b/highs/lp_data/HighsLp.h
+@@ -16,6 +16,10 @@
+ #include "lp_data/HStruct.h"
+ #include "util/HighsSparseMatrix.h"
+ 
++// TRICERATOPS begin
++#include "custom/PWLStructure.h"
++
++// TRICERATOPS end
+ class HighsLp {
+  public:
+   HighsLp() { clear(); }
+@@ -29,6 +33,18 @@
+   std::vector<double> row_lower_;
+   std::vector<double> row_upper_;
+ 
++  // TRICERATOPS begin
++  std::vector<Custom::PWLBlock> pwl_blocks_;
++  std::vector<HighsInt> nonblock_variables_;
++  std::vector<HighsInt> nonblock_logicals_;
++  std::vector<HighsInt> block_logicals_;
++  std::vector<Custom::VariableType> col_block_type_;
++  std::vector<HighsInt> col_block_idx_;
++  bool use_blocks_ = false;
++  HighsInt custom_variable_in = -1;
++  HighsInt custom_variable_out = -1;
++
++  // TRICERATOPS end
+   HighsSparseMatrix a_matrix_;
+ 
+   ObjSense sense_;
+@@ -91,6 +107,11 @@
+   void deleteCols(const HighsIndexCollection& index_collection);
+   void deleteRows(const HighsIndexCollection& index_collection);
+   void unapplyMods();
++  // TRICERATOPS begin
++  void priceByColumnWithLp(const bool quad_precision,
++                                      HVector& result, const HVector& column, HighsSimplexInfo& info,
++                                      const HighsInt debug_report = -2);
++  // TRICERATOPS end
+   void clear();
+ };
+ 
+--- a/highs/lp_data/HighsLpUtils.cpp
++++ b/highs/lp_data/HighsLpUtils.cpp
+@@ -1106,9 +1106,144 @@
+   double min_allow_row_scale = min_allow_scale;
+   double max_allow_row_scale = max_allow_scale;
+ 
+-  // Search up to 6 times
++  // TRICERATOPS begin
++  // Block-preserving equilibration. With block
++  // structure all lambda columns of a block get one common column factor, so
++  // that the reduced costs of a block stay an affine function of its (scaled)
++  // breakpoint data; rows, including the three block rows, and all other
++  // columns are free. The block descriptors are recomputed from the scaled
++  // matrix in HEkk::initialiseForSolve. Instead of the six rounds below:
++  // 20 rounds of
++  // geometric-mean scaling in the log domain, rows first, then columns (over
++  // all columns of a block for its lambda columns), costs not included, no
++  // limit on the factors; rounding to powers of two follows below.
++  // col_group[iCol] is a block index for lambda columns, -1 otherwise.
++  if (lp.use_blocks_ && !lp.pwl_blocks_.empty()) {
++    vector<HighsInt> col_group(numCol, -1);
++    HighsInt num_group = 0;
++    for (const Custom::PWLBlock& block : lp.pwl_blocks_) {
++      for (HighsInt iCol : block.all_cols) col_group[iCol] = num_group;
++      num_group++;
++    }
++    // Scaling unit of a column: the column itself outside blocks, numCol +
++    // block index for lambda columns.
++    //
++    // log|a| is computed once per
++    // nonzero. Within a block all lambda columns have the same log factor lc
++    // and within a row all entries the same log factor lr, so the min (max)
++    // over the entries of a block in a row of la + lr + lc is attained at the
++    // min (max) of la: floating-point addition is monotone. These min and max
++    // are computed once per (block, row) pair, and each round only visits the
++    // pairs and the entries of the columns outside blocks.
++    const HighsInt num_unit = numCol + num_group;
++    vector<HighsInt> col_unit(numCol);
++    for (HighsInt iCol = 0; iCol < numCol; iCol++)
++      col_unit[iCol] = col_group[iCol] >= 0 ? numCol + col_group[iCol] : iCol;
++    const HighsInt num_nz = Astart[numCol];
++    vector<double> log_abs_value(num_nz, 0.0);
++    for (HighsInt k = 0; k < num_nz; k++)
++      if (Avalue[k] != 0) log_abs_value[k] = log(fabs(Avalue[k]));
++    // columns of each group (counting sort by col_group)
++    vector<HighsInt> group_start(num_group + 1, 0);
++    for (HighsInt iCol = 0; iCol < numCol; iCol++)
++      if (col_group[iCol] >= 0) group_start[col_group[iCol] + 1]++;
++    for (HighsInt group = 0; group < num_group; group++)
++      group_start[group + 1] += group_start[group];
++    vector<HighsInt> group_col(group_start[num_group]);
++    {
++      vector<HighsInt> next(group_start.begin(), group_start.end() - 1);
++      for (HighsInt iCol = 0; iCol < numCol; iCol++)
++        if (col_group[iCol] >= 0) group_col[next[col_group[iCol]]++] = iCol;
++    }
++    // (group, row) pairs with the min and max of log|a| over the nonzeros
++    vector<HighsInt> pair_unit, pair_row;
++    vector<double> pair_lo, pair_hi;
++    {
++      vector<HighsInt> row_pair(numRow, -1);
++      for (HighsInt group = 0; group < num_group; group++) {
++        const size_t first_pair = pair_row.size();
++        for (HighsInt g = group_start[group]; g < group_start[group + 1]; g++) {
++          const HighsInt iCol = group_col[g];
++          for (HighsInt k = Astart[iCol]; k < Astart[iCol + 1]; k++) {
++            if (Avalue[k] == 0) continue;
++            const HighsInt iRow = Aindex[k];
++            HighsInt p = row_pair[iRow];
++            if (p < 0) {
++              p = (HighsInt)pair_row.size();
++              row_pair[iRow] = p;
++              pair_unit.push_back(numCol + group);
++              pair_row.push_back(iRow);
++              pair_lo.push_back(log_abs_value[k]);
++              pair_hi.push_back(log_abs_value[k]);
++            } else {
++              pair_lo[p] = min(pair_lo[p], log_abs_value[k]);
++              pair_hi[p] = max(pair_hi[p], log_abs_value[k]);
++            }
++          }
++        }
++        for (size_t p = first_pair; p < pair_row.size(); p++) row_pair[pair_row[p]] = -1;
++      }
++    }
++    const HighsInt num_pair = (HighsInt)pair_row.size();
++    vector<double> log_row(numRow, 0.0);
++    vector<double> log_unit(num_unit, 0.0);
++    vector<double> lo, hi;
++    for (HighsInt round = 0; round < 20; round++) {
++      // rows
++      lo.assign(numRow, finite_infinity);
++      hi.assign(numRow, -finite_infinity);
++      for (HighsInt iCol = 0; iCol < numCol; iCol++) {
++        if (col_group[iCol] >= 0) continue;
++        const double lc = log_unit[iCol];
++        for (HighsInt k = Astart[iCol]; k < Astart[iCol + 1]; k++) {
++          if (Avalue[k] == 0) continue;
++          const HighsInt iRow = Aindex[k];
++          const double v = log_abs_value[k] + log_row[iRow] + lc;
++          lo[iRow] = min(lo[iRow], v);
++          hi[iRow] = max(hi[iRow], v);
++        }
++      }
++      for (HighsInt p = 0; p < num_pair; p++) {
++        const HighsInt iRow = pair_row[p];
++        const double lc = log_unit[pair_unit[p]];
++        lo[iRow] = min(lo[iRow], pair_lo[p] + log_row[iRow] + lc);
++        hi[iRow] = max(hi[iRow], pair_hi[p] + log_row[iRow] + lc);
++      }
++      for (HighsInt iRow = 0; iRow < numRow; iRow++)
++        if (lo[iRow] < finite_infinity) log_row[iRow] -= (lo[iRow] + hi[iRow]) / 2;
++      // columns and groups
++      lo.assign(num_unit, finite_infinity);
++      hi.assign(num_unit, -finite_infinity);
++      for (HighsInt iCol = 0; iCol < numCol; iCol++) {
++        if (col_group[iCol] >= 0) continue;
++        const double lc = log_unit[iCol];
++        for (HighsInt k = Astart[iCol]; k < Astart[iCol + 1]; k++) {
++          if (Avalue[k] == 0) continue;
++          const double v = log_abs_value[k] + log_row[Aindex[k]] + lc;
++          lo[iCol] = min(lo[iCol], v);
++          hi[iCol] = max(hi[iCol], v);
++        }
++      }
++      for (HighsInt p = 0; p < num_pair; p++) {
++        const HighsInt unit = pair_unit[p];
++        const HighsInt iRow = pair_row[p];
++        const double lc = log_unit[unit];
++        lo[unit] = min(lo[unit], pair_lo[p] + log_row[iRow] + lc);
++        hi[unit] = max(hi[unit], pair_hi[p] + log_row[iRow] + lc);
++      }
++      for (HighsInt unit = 0; unit < num_unit; unit++)
++        if (lo[unit] < finite_infinity) log_unit[unit] -= (lo[unit] + hi[unit]) / 2;
++    }
++    for (HighsInt iRow = 0; iRow < numRow; iRow++) rowScale[iRow] = exp(log_row[iRow]);
++    for (HighsInt iCol = 0; iCol < numCol; iCol++) colScale[iCol] = exp(log_unit[col_unit[iCol]]);
++  }
++  // Declared outside the six rounds, since they are used again below
+   vector<double> row_min_value(numRow, finite_infinity);
+   vector<double> row_max_value(numRow, 1 / finite_infinity);
++  if (!(lp.use_blocks_ && !lp.pwl_blocks_.empty())) {
++
++  // Search up to 6 times
++  // TRICERATOPS end
+   for (HighsInt search_count = 0; search_count < 6; search_count++) {
+     // Find column scale, prepare row data
+     for (HighsInt iCol = 0; iCol < numCol; iCol++) {
+@@ -1148,6 +1283,9 @@
+     row_min_value.assign(numRow, finite_infinity);
+     row_max_value.assign(numRow, 1 / finite_infinity);
+   }
++  // TRICERATOPS begin
++  }  // end of the six rounds of HiGHS (no block structure)
++  // TRICERATOPS end
+   // Make it numerically better
+   // Also determine the max and min row and column scaling factors
+   double min_col_scale = finite_infinity;
+--- a/highs/lp_data/HighsOptions.h
++++ b/highs/lp_data/HighsOptions.h
+@@ -315,6 +315,10 @@
+ const string kHipoAmdString = "amd";
+ const string kHipoRcmString = "rcm";
+ 
++// TRICERATOPS begin
++const string kBreakpointFileString = "breakpoint_file";
++
++// TRICERATOPS end
+ struct HighsOptionsStruct {
+   // Run-time options read from the command line
+   std::string presolve;
+@@ -353,6 +357,10 @@
+   HighsInt simplex_crash_strategy;
+   HighsInt simplex_dual_edge_weight_strategy;
+   HighsInt simplex_primal_edge_weight_strategy;
++  // TRICERATOPS begin
++  HighsInt simplex_primal_correction_strategy;
++  HighsInt simplex_primal_stall_iterations;
++  // TRICERATOPS end
+   HighsInt simplex_iteration_limit;
+   HighsInt simplex_update_limit;
+   HighsInt simplex_min_concurrency;
+@@ -493,6 +501,12 @@
+   HighsInt mip_lifting_for_probing;
+   bool mip_allow_cut_separation_at_nodes;
+ 
++  // TRICERATOPS begin
++  std::string breakpoint_file;
++  bool breakpoint_hull_from_file;
++  bool use_block_structure;
++
++  // TRICERATOPS end
+   // Logging callback identifiers
+   HighsLogOptions log_options;
+   virtual ~HighsOptionsStruct() {}
+@@ -532,6 +546,10 @@
+         simplex_crash_strategy(0),
+         simplex_dual_edge_weight_strategy(0),
+         simplex_primal_edge_weight_strategy(0),
++        // TRICERATOPS begin
++        simplex_primal_correction_strategy(kSimplexPrimalCorrectionStrategyAlways),
++        simplex_primal_stall_iterations(0),
++        // TRICERATOPS end
+         simplex_iteration_limit(0),
+         simplex_update_limit(0),
+         simplex_min_concurrency(0),
+@@ -650,7 +668,11 @@
+         mip_root_presolve_only(false),
+         mip_lifting_for_probing(-1),
+         // clang-format off
+-        mip_allow_cut_separation_at_nodes(true) {};
++        // TRICERATOPS begin
++        mip_allow_cut_separation_at_nodes(true),
++        breakpoint_file(""),
++        breakpoint_hull_from_file(false) {};
++        // TRICERATOPS end
+   // clang-format on
+ };
+ 
+@@ -900,6 +922,27 @@
+         kSimplexEdgeWeightStrategyMax);
+     records.push_back(record_int);
+ 
++    // TRICERATOPS begin
++    record_int = new OptionRecordInt(
++        "simplex_primal_correction_strategy",
++        "Primal simplex bound correction: 0 => no bound shift; "
++        "2 => shift violated bounds",
++        advanced, &simplex_primal_correction_strategy,
++        kSimplexPrimalCorrectionStrategyNone,
++        kSimplexPrimalCorrectionStrategyAlways,
++        kSimplexPrimalCorrectionStrategyAlways);
++    records.push_back(record_int);
++
++    record_int = new OptionRecordInt(
++        "simplex_primal_stall_iterations",
++        "Primal simplex with bound perturbation off: "
++        "switch the bound perturbation (of the non-block columns) on after "
++        "this many phase-2 iterations without a change of the objective "
++        "value; 0 => never",
++        advanced, &simplex_primal_stall_iterations, 0, 0, kHighsIInf);
++    records.push_back(record_int);
++
++    // TRICERATOPS end
+     record_int = new OptionRecordInt(
+         "simplex_iteration_limit",
+         "Iteration limit for simplex solver when solving LPs, but not "
+@@ -1629,6 +1672,24 @@
+         advanced, &centring_ratio_tolerance, 0, 100, kHighsInf);
+     records.push_back(record_double);
+ 
++    // TRICERATOPS begin
++    record_string =
++        new OptionRecordString(kBreakpointFileString,
++                               "Breakpoint File.",
++                               advanced, &breakpoint_file, "");
++    records.push_back(record_string);
++
++    record_bool = new OptionRecordBool(
++        "breakpoint_hull_from_file",
++        "Take the lower and upper chains of the blocks from the breakpoint "
++        "file instead of computing them "
++        "from the matrix at the start of the run clock",
++        advanced, &breakpoint_hull_from_file, false);
++    records.push_back(record_bool);
++
++    
++
++    // TRICERATOPS end
+     // Set up the log_options aliases
+     log_options.clear();
+     log_options.log_stream =
+--- a/highs/simplex/HApp.h
++++ b/highs/simplex/HApp.h
+@@ -283,6 +283,7 @@
+       //
+       // Solve the scaled LP!
+       //
++      ekk_instance.primal_taboo_exit_with_blocks_ = false;  // TRICERATOPS
+       return_status = ekk_instance.solve();
+       ekk_instance.unpermute();
+       ekk_instance.undualize();
+@@ -353,10 +354,15 @@
+                     highs_info.num_dual_infeasibilities,
+                     highs_info.max_dual_infeasibility,
+                     highs_info.sum_dual_infeasibilities);
+-      // Determine whether refinement will take place
++      // TRICERATOPS begin
++      // Determine whether refinement will take place. A taboo exit of the
++      // primal simplex with breakpoints counts as its failure, so it is not
++      // rescued by solving the unscaled LP with the dual simplex.
++      // TRICERATOPS end
+       refine_solution =
+           options.simplex_unscaled_solution_strategy ==
+               kSimplexUnscaledSolutionStrategyRefine &&
++          !ekk_instance.primal_taboo_exit_with_blocks_ &&  // TRICERATOPS
+           (scaled_optimality_but_unscaled_infeasibilities ||
+            scaled_model_status == HighsModelStatus::kInfeasible ||
+            scaled_model_status == HighsModelStatus::kUnboundedOrInfeasible ||
+@@ -445,7 +451,7 @@
+         // simplex
+         assert(num_unscaled_primal_infeasibilities > 0);
+         if (options.simplex_strategy != kSimplexStrategyDual)
+-          highsLogDev(
++          highsLogUser(  // TRICERATOPS
+               options.log_options, HighsLogType::kInfo,
+               "Forcing change from %s to %s\n",
+               ekk_instance.simplexStrategyToString(options.simplex_strategy)
+--- a/highs/simplex/HEkk.cpp
++++ b/highs/simplex/HEkk.cpp
+@@ -108,6 +108,7 @@
+ void HEkk::clearEkkDualEdgeWeightData() {
+   this->dual_edge_weight_.clear();
+   this->scattered_dual_edge_weight_.clear();
++  noteScatteredEdgeWeightBulkChange();  // TRICERATOPS
+ }
+ 
+ void HEkk::clearEkkData() {
+@@ -198,6 +199,10 @@
+   info.backtracking_basis_workLowerShift_.clear();
+   info.backtracking_basis_workUpperShift_.clear();
+   info.backtracking_basis_edge_weight_.clear();
++  // TRICERATOPS begin
++  noteWorkShiftBulkChange();
++  noteScatteredEdgeWeightBulkChange();
++  // TRICERATOPS end
+   info.simplex_strategy = 0;
+   info.dual_edge_weight_strategy = 0;
+   info.primal_edge_weight_strategy = 0;
+@@ -1000,22 +1005,28 @@
+ }
+ 
+ HighsStatus HEkk::solve(const bool force_phase2) {
++    
+   debugInitialise();
+ 
+   initialiseAnalysis();
+   initialiseControl();
+ 
+-  if (analysis_.analyse_simplex_time)
++  // TRICERATOPS begin
++  if (analysis_.analyse_simplex_time) {
+     analysis_.simplexTimerStart(SimplexTotalClock);
++  }
++  // TRICERATOPS end
+   dual_simplex_cleanup_level_ = 0;
+   dual_simplex_phase1_cleanup_level_ = 0;
+ 
+   previous_iteration_cycling_detected = -kHighsIInf;
+-
+   initialiseForSolve();
+-
++  // TRICERATOPS begin
++  analysis_.simplexTimerStart(CustomDebugCheckDataClock);
+   const HighsDebugStatus simplex_nla_status =
+       simplex_nla_.debugCheckData("Before HEkk::solve()");
++  analysis_.simplexTimerStop(CustomDebugCheckDataClock);
++  // TRICERATOPS end
+   const bool simplex_nla_ok = simplex_nla_status == HighsDebugStatus::kOk;
+   if (!simplex_nla_ok) {
+     highsLogUser(options_->log_options, HighsLogType::kError,
+@@ -1023,16 +1034,21 @@
+     assert(simplex_nla_ok);
+     return returnFromEkkSolve(HighsStatus::kError);
+   }
+-
++  analysis_.simplexTimerStart(CustomExperimentalClock4);  // TRICERATOPS
+   const bool report_initial_basis = false;
+   if (report_initial_basis) debugReportInitialBasis();
+ 
+   assert(status_.has_basis);
+   assert(status_.has_invert);
+   assert(status_.initialised_for_solve);
++  analysis_.simplexTimerStop(CustomExperimentalClock4);  // TRICERATOPS
+   if (model_status_ == HighsModelStatus::kOptimal)
+     return returnFromEkkSolve(HighsStatus::kOk);
+ 
++  // TRICERATOPS begin
++  analysis_.simplexTimerStart(CustomExperimentalClock4);
++  
++  // TRICERATOPS end
+   HighsStatus return_status = HighsStatus::kOk;
+   HighsStatus call_status;
+   std::string algorithm_name;
+@@ -1049,18 +1065,29 @@
+   chooseSimplexStrategyThreads(*options_, info_);
+   HighsInt& simplex_strategy = info_.simplex_strategy;
+ 
++  // TRICERATOPS begin
++  analysis_.simplexTimerStop(CustomExperimentalClock4);
+   // Initial solve according to strategy
+   if (simplex_strategy == kSimplexStrategyPrimal) {
++    analysis_.simplexTimerStart(CustomExperimentalClock4);
++  // TRICERATOPS end
+     algorithm_name = "primal";
+     reportSimplexPhaseIterations(options_->log_options, iteration_count_, info_,
+                                  true);
+     highsLogUser(options_->log_options, HighsLogType::kInfo, "Using %s\n",
+                  simplexStrategyToString(kSimplexStrategyPrimal).c_str());
++    // TRICERATOPS begin
++    analysis_.simplexTimerStop(CustomExperimentalClock4);
++    analysis_.simplexTimerStart(CustomExperimentalClock2);
+     HEkkPrimal primal_solver(*this);
++    analysis_.simplexTimerStop(CustomExperimentalClock2);
+     call_status = primal_solver.solve(force_phase2);
++    analysis_.simplexTimerStart(CustomExperimentalClock4);
++    // TRICERATOPS end
+     assert(called_return_from_solve_);
+     return_status = interpretCallStatus(options_->log_options, call_status,
+                                         return_status, "HEkkPrimal::solve");
++    analysis_.simplexTimerStop(CustomExperimentalClock4);  // TRICERATOPS
+   } else {
+     algorithm_name = "dual";
+     reportSimplexPhaseIterations(options_->log_options, iteration_count_, info_,
+@@ -1081,7 +1108,11 @@
+                    simplexStrategyToString(kSimplexStrategyDual).c_str());
+     }
+     HEkkDual dual_solver(*this);
++    // TRICERATOPS begin
++    const bool blocks_suspended = suspendBlocks();
+     call_status = dual_solver.solve(force_phase2);
++    if (blocks_suspended) resumeBlocks();
++    // TRICERATOPS end
+     assert(called_return_from_solve_);
+     return_status = interpretCallStatus(options_->log_options, call_status,
+                                         return_status, "HEkkDual::solve");
+@@ -1099,9 +1130,14 @@
+     }
+   }
+ 
++  // TRICERATOPS begin
++  analysis_.simplexTimerStart(CustomExperimentalClock4);
+   reportSimplexPhaseIterations(options_->log_options, iteration_count_, info_);
++  analysis_.simplexTimerStop(CustomExperimentalClock4);
+   if (return_status == HighsStatus::kError)
+     return returnFromEkkSolve(return_status);
++  analysis_.simplexTimerStart(CustomExperimentalClock4);
++  // TRICERATOPS end
+   highsLogDev(options_->log_options, HighsLogType::kInfo,
+               "%s simplex solver returns %" HIGHSINT_FORMAT
+               " primal and %" HIGHSINT_FORMAT
+@@ -1116,6 +1152,7 @@
+   if (analysis_.analyse_simplex_summary_data) analysis_.summaryReport();
+   if (analysis_.analyse_factor_data) analysis_.reportInvertFormData();
+   if (analysis_.analyse_factor_time) analysis_.reportFactorTimer();
++  analysis_.simplexTimerStop(CustomExperimentalClock4);  // TRICERATOPS
+   return returnFromEkkSolve(return_status);
+ }
+ 
+@@ -1161,13 +1198,65 @@
+     assert(move != kIllegalMoveValue);
+     basis_.nonbasicMove_[iCol] = move;
+   }
+-  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+-    HighsInt iVar = num_col + iRow;
+-    basis_.nonbasicFlag_[iVar] = kNonbasicFlagFalse;
+-    HighsHashHelpers::sparse_combine(basis_.hash, iVar);
+-    basis_.basicIndex_[iRow] = iVar;
++  // TRICERATOPS begin
++  
++  if (this->lp_.use_blocks_) {
++    for (HighsInt iCol = num_col; iCol < num_col + num_row; iCol++) {
++      basis_.nonbasicFlag_[iCol] = kNonbasicFlagTrue;
++    }
++    // Starting basis: for every block tau, its first breakpoint column and
++    // sigma (its last breakpoint column if sigma is basic already); the
++    // logicals of the other rows complete the basis.
++    HighsLp* lp = &this->lp_;
++    HighsInt basis_idx = 0;
++    for(size_t block_idx = 0; block_idx < lp->pwl_blocks_.size(); block_idx++){
++      Custom::PWLBlock* block = &lp->pwl_blocks_[block_idx];
++      const HighsInt left = block->extreme_indices_lower.front(); //lambda_0
++      const HighsInt right = block->extreme_indices_lower.back(); //lambda_kappa
++      std::vector<HighsInt> iVarL;
++      if (basis_.nonbasicFlag_[block->sigma_index] == kNonbasicFlagFalse) {
++        iVarL.emplace_back(right);
++      } else {
++        iVarL.emplace_back(block->sigma_index);
++      }
++      iVarL.emplace_back(block->tau_index);
++      iVarL.emplace_back(left);
++      for (HighsInt iVar : iVarL) {
++        basis_.nonbasicFlag_[iVar] = kNonbasicFlagFalse;
++        HighsHashHelpers::sparse_combine(basis_.hash, iVar);
++        basis_.basicIndex_[basis_idx] = iVar;
++        basis_idx++;
++      }
++    }
++    
++    HighsInt nbl = 0;
++    for (HighsInt iVar = num_col; iVar < num_col + num_row; iVar++) {
++      if (lp->col_block_type_[iVar] == Custom::VariableType::cBlockConstrVar) {
++        continue;
++      }
++      basis_.nonbasicFlag_[iVar] = kNonbasicFlagFalse;
++      HighsHashHelpers::sparse_combine(basis_.hash, iVar);
++      basis_.basicIndex_[basis_idx] = iVar;
++      basis_idx++;
++      nbl++;
++    }
++    
++    assert(basis_idx == num_row);
++    info_.num_basic_logicals = nbl;
+   }
+-  info_.num_basic_logicals = num_row;
++  else {
++  // TRICERATOPS end
++    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
++      HighsInt iVar = num_col + iRow;
++      basis_.nonbasicFlag_[iVar] = kNonbasicFlagFalse;
++      HighsHashHelpers::sparse_combine(basis_.hash, iVar);
++      basis_.basicIndex_[iRow] = iVar;
++    }
++    info_.num_basic_logicals = num_row;
++  // TRICERATOPS begin
++  }
++  
++  // TRICERATOPS end
+   status_.has_basis = true;
+   return HighsStatus::kOk;
+ }
+@@ -1304,6 +1393,10 @@
+   const HighsInt num_row = incumbent_lp.num_row_;
+   const vector<double>& col_scale = incumbent_lp.scale_.col;
+   const vector<double>& row_scale = incumbent_lp.scale_.row;
++  // TRICERATOPS begin
++  lazyUpdateWorkDual();
++  noteWorkShiftBulkChange();
++  // TRICERATOPS end
+   for (HighsInt iCol = 0; iCol < num_col; iCol++) {
+     const HighsInt iVar = iCol;
+     const double factor = col_scale[iCol];
+@@ -1347,6 +1440,7 @@
+ 
+ HighsSolution HEkk::getSolution() {
+   HighsSolution solution;
++  lazyUpdateWorkDual();  // TRICERATOPS
+   // Scatter the basic primal values
+   for (HighsInt iRow = 0; iRow < lp_.num_row_; iRow++)
+     info_.workValue_[basis_.basicIndex_[iRow]] = info_.baseValue_[iRow];
+@@ -1375,7 +1469,11 @@
+   return solution;
+ }
+ 
+-HighsBasis HEkk::getHighsBasis(HighsLp& use_lp) const {
++// TRICERATOPS begin
++// Not const, since it calls lazyUpdateWorkDual.
++HighsBasis HEkk::getHighsBasis(HighsLp& use_lp) {
++  lazyUpdateWorkDual();
++// TRICERATOPS end
+   HighsInt num_col = use_lp.num_col_;
+   HighsInt num_row = use_lp.num_row_;
+   HighsBasis highs_basis;
+@@ -1469,7 +1567,14 @@
+   // basis to use
+   if (only_from_known_basis) assert(status_.has_basis);
+   // If there is no simplex basis, set up a logical basis
+-  if (!status_.has_basis) setBasis();
++  // TRICERATOPS begin
++  if (!status_.has_basis) {
++    analysis_.simplexTimerStart(CustomSetBasisClock);
++    setBasis();
++    analysis_.simplexTimerStop(CustomSetBasisClock);
++  
++  }
++  // TRICERATOPS end
+   // The simplex NLA operates in the scaled space if the LP has
+   // scaling factors. If they exist but haven't been applied, then the
+   // simplex NLA needs a separate, scaled constraint matrix. Thus
+@@ -1494,6 +1599,7 @@
+   } else {
+     // todo @ Julian: this fails on glass4
+     assert(info_.factor_pivot_threshold >= options_->factor_pivot_threshold);
++    analysis_.simplexTimerStart(CustomNLASetupClock);  // TRICERATOPS
+     simplex_nla_.setup(
+         &(this->lp_),                     //&lp_,
+         this->basis_.basicIndex_.data(),  // basis_.basicIndex_.data(),
+@@ -1501,11 +1607,14 @@
+         this->timer_,                     // timer_,
+         &(this->analysis_),               //&analysis_,
+         local_scaled_a_matrix, this->info_.factor_pivot_threshold);
++    analysis_.simplexTimerStop(CustomNLASetupClock);  // TRICERATOPS
+     status_.has_nla = true;
+   }
+ 
+   if (!status_.has_invert) {
++    
+     const HighsInt rank_deficiency = computeFactor();
++    
+     if (rank_deficiency) {
+       // Basis is rank deficient
+       highsLogDev(
+@@ -1597,13 +1706,41 @@
+   assert(return_status == HighsStatus::kOk);
+   assert(status_.has_basis);
+ 
++  // TRICERATOPS begin
++  // Block pricing needs one common column factor for all lambda columns of a
++  // block (rows may be scaled freely). The block descriptors (increments,
++  // coefficients, r_val) are read from the matrix the simplex method works
++  // on, so they are recomputed here from lp_.a_matrix_, which is scaled if
++  // the simplex method runs in scaled space. Positive factors keep the hull
++  // vertices and the sign of the increments, so the classification of the
++  // breakpoints from the breakpoint file stays valid. With the max-value
++  // scaling of normalized data all factors are 1 and nothing changes.
++  if (lp_.use_blocks_) {
++    if (lp_.is_scaled_) {
++      for (const Custom::PWLBlock& block : lp_.pwl_blocks_) {
++        assert(!block.all_cols.empty());
++        const double factor = lp_.scale_.col[block.all_cols.front()];
++        for (HighsInt iCol : block.all_cols) assert(lp_.scale_.col[iCol] == factor);
++        (void)factor;
++      }
++    }
++    for (Custom::PWLBlock& block : lp_.pwl_blocks_) {
++      block.set_r_val(lp_.a_matrix_);
++      block.set_inc(lp_.a_matrix_);
++      block.set_coef(lp_.a_matrix_);
++    }
++  }
++
++  analysis_.simplexTimerStart(CustomExperimentalClock1);
+   updateSimplexOptions();
+   initialiseSimplexLpRandomVectors();
+-  initialisePartitionedRowwiseMatrix();  // Timed
++  if (!lp_.use_blocks_) initialisePartitionedRowwiseMatrix();  // Timed
++  // TRICERATOPS end
+   allocateWorkAndBaseArrays();
+   initialiseCost(SimplexAlgorithm::kPrimal, kSolvePhaseUnknown, false);
+   initialiseBound(SimplexAlgorithm::kPrimal, kSolvePhaseUnknown, false);
+   initialiseNonbasicValueAndMove();
++  analysis_.simplexTimerStop(CustomExperimentalClock1);  // TRICERATOPS
+   computePrimal();                // Timed
+   computeDual();                  // Timed
+   computeSimplexInfeasible();     // Timed
+@@ -1613,11 +1750,21 @@
+ 
+   bool primal_feasible = info_.num_primal_infeasibilities == 0;
+   bool dual_feasible = info_.num_dual_infeasibilities == 0;
++  // TRICERATOPS begin
++  analysis_.simplexTimerStart(CustomExperimentalClock1);
+   visited_basis_.clear();
+   visited_basis_.insert(basis_.hash);
++  analysis_.simplexTimerStop(CustomExperimentalClock1);
+   model_status_ = HighsModelStatus::kNotset;
+-  if (primal_feasible && dual_feasible)
++  // With block structure computeSimplexDualInfeasible does not evaluate the
++  // lambda columns and reports no dual infeasibility, so a primal feasible
++  // starting basis would be declared optimal without a single iteration.
++  // With blocks, optimality is decided by block pricing in the primal
++  // simplex method instead.
++  if (primal_feasible && dual_feasible && !lp_.use_blocks_)
++  // TRICERATOPS end
+     model_status_ = HighsModelStatus::kOptimal;
++
+ }
+ 
+ void HEkk::setSimplexOptions() {
+@@ -1630,6 +1777,10 @@
+   //
+   info_.dual_edge_weight_strategy = options_->simplex_dual_edge_weight_strategy;
+   info_.price_strategy = options_->simplex_price_strategy;
++  // TRICERATOPS begin
++  // Row PRICE needs ar_matrix_
++  if (lp_.use_blocks_) info_.price_strategy = kSimplexPriceStrategyCol;
++  // TRICERATOPS end
+   info_.dual_simplex_cost_perturbation_multiplier =
+       options_->dual_simplex_cost_perturbation_multiplier;
+   info_.primal_simplex_bound_perturbation_multiplier =
+@@ -1695,8 +1846,13 @@
+ void HEkk::chooseSimplexStrategyThreads(const HighsOptions& options,
+                                         HighsSimplexInfo& info) {
+   // Ensure that this is not called with an optimal basis
+-  assert(info.num_dual_infeasibilities > 0 ||
++  // TRICERATOPS begin
++  // With blocks the dual infeasibilities of the lambda columns are not
++  // counted (computeSimplexDualInfeasible), so a primal feasible starting
++  // basis passes here without being known to be optimal (initialiseForSolve)
++  assert(lp_.use_blocks_ || info.num_dual_infeasibilities > 0 ||
+          info.num_primal_infeasibilities > 0);
++  // TRICERATOPS end
+   // Set the internal simplex strategy and number of threads for dual
+   // simplex
+   HighsInt& simplex_strategy = info.simplex_strategy;
+@@ -1794,8 +1950,12 @@
+   // after INVERT, they can be gathered according to the new
+   // permutation of basicIndex
+   analysis_.simplexTimerStart(PermWtClock);
+-  for (HighsInt i = 0; i < lp_.num_row_; i++)
++  // TRICERATOPS begin
++  for (HighsInt i = 0; i < lp_.num_row_; i++) {
+     scattered_dual_edge_weight_[basicIndex[i]] = dual_edge_weight_[i];
++    noteScatteredEdgeWeightChange(basicIndex[i]);
++  }
++  // TRICERATOPS end
+   analysis_.simplexTimerStop(PermWtClock);
+ 
+   // Call computeFactor to perform INVERT
+@@ -1886,14 +2046,29 @@
+   for (HighsInt iVar = 0; iVar < num_tot; iVar++)
+     scattered_dual_edge_weight_[iVar] =
+         info_.backtracking_basis_edge_weight_[iVar];
++  // TRICERATOPS begin
++  noteWorkShiftBulkChange();
++  noteScatteredEdgeWeightBulkChange();
++  // The block record of the basic columns belongs to the basis that
++  // was rejected, so rebuild it for the backtracking basis
++  if (lp_.use_blocks_) syncBlockBasis();
++#ifdef HIGHS_DEBUG_BACKTRACKING_COPY
++  fprintf(stderr, "Backtracking copy check: backtracking in iteration %d\n",
++          (int)iteration_count_);
++#endif
++  // TRICERATOPS end
+   return true;
+ }
+ 
+ void HEkk::putBacktrackingBasis() {
+   const vector<HighsInt>& basicIndex = basis_.basicIndex_;
+   analysis_.simplexTimerStart(PermWtClock);
+-  for (HighsInt i = 0; i < lp_.num_row_; i++)
++  // TRICERATOPS begin
++  for (HighsInt i = 0; i < lp_.num_row_; i++) {
+     scattered_dual_edge_weight_[basicIndex[i]] = dual_edge_weight_[i];
++    noteScatteredEdgeWeightChange(basicIndex[i]);
++  }
++  // TRICERATOPS end
+   analysis_.simplexTimerStop(PermWtClock);
+   putBacktrackingBasis(basicIndex);
+ }
+@@ -1907,11 +2082,75 @@
+   info_.backtracking_basis_costs_perturbed_ = info_.costs_perturbed;
+   info_.backtracking_basis_bounds_shifted_ = info_.bounds_shifted;
+   info_.backtracking_basis_bounds_perturbed_ = info_.bounds_perturbed;
+-  info_.backtracking_basis_workShift_ = info_.workShift_;
++  // TRICERATOPS begin
++  // Copy only the entries written since the last call, unless a
++  // bulk change requires a full copy
++  if (work_shift_bulk_change_) {
++    info_.backtracking_basis_workShift_ = info_.workShift_;
++  } else {
++    for (HighsInt iVar : work_shift_changed_)
++      info_.backtracking_basis_workShift_[iVar] = info_.workShift_[iVar];
++  }
++  work_shift_changed_.clear();
++  work_shift_bulk_change_ = false;
+   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
++  if (scattered_edge_weight_bulk_change_) {
++  // TRICERATOPS end
++    for (HighsInt iVar = 0; iVar < num_tot; iVar++)
++      info_.backtracking_basis_edge_weight_[iVar] =
++          scattered_dual_edge_weight_[iVar];
++  // TRICERATOPS begin
++  } else {
++    for (HighsInt iVar : scattered_edge_weight_changed_)
++      info_.backtracking_basis_edge_weight_[iVar] =
++          scattered_dual_edge_weight_[iVar];
++  }
++  scattered_edge_weight_changed_.clear();
++  scattered_edge_weight_bulk_change_ = false;
++#ifdef HIGHS_DEBUG_BACKTRACKING_COPY
++  // Compare with the full copy made before the change
++  bool copy_ok = info_.backtracking_basis_workShift_ == info_.workShift_;
+   for (HighsInt iVar = 0; iVar < num_tot; iVar++)
+-    info_.backtracking_basis_edge_weight_[iVar] =
+-        scattered_dual_edge_weight_[iVar];
++    if (info_.backtracking_basis_edge_weight_[iVar] !=
++        scattered_dual_edge_weight_[iVar])
++      copy_ok = false;
++  if (!copy_ok) {
++    fprintf(stderr,
++            "Backtracking copy check: mismatch in iteration %d\n",
++            (int)iteration_count_);
++    abort();
++  }
++#endif
++}
++
++void HEkk::noteWorkShiftChange(const HighsInt iVar) {
++  if (work_shift_bulk_change_) return;
++  if (work_shift_changed_.size() >= info_.workShift_.size()) {
++    noteWorkShiftBulkChange();
++    return;
++  }
++  work_shift_changed_.push_back(iVar);
++}
++
++void HEkk::noteWorkShiftBulkChange() {
++  work_shift_bulk_change_ = true;
++  work_shift_changed_.clear();
++}
++
++void HEkk::noteScatteredEdgeWeightChange(const HighsInt iVar) {
++  if (scattered_edge_weight_bulk_change_) return;
++  if (scattered_edge_weight_changed_.size() >=
++      scattered_dual_edge_weight_.size()) {
++    noteScatteredEdgeWeightBulkChange();
++    return;
++  }
++  scattered_edge_weight_changed_.push_back(iVar);
++}
++
++void HEkk::noteScatteredEdgeWeightBulkChange() {
++  scattered_edge_weight_bulk_change_ = true;
++  scattered_edge_weight_changed_.clear();
++  // TRICERATOPS end
+ }
+ 
+ void HEkk::computePrimalObjectiveValue() {
+@@ -1924,11 +2163,21 @@
+           info_.baseValue_[iRow] * lp_.col_cost_[iVar];
+     }
+   }
+-  for (HighsInt iCol = 0; iCol < lp_.num_col_; iCol++) {
+-    if (basis_.nonbasicFlag_[iCol])
+-      info_.primal_objective_value +=
+-          info_.workValue_[iCol] * lp_.col_cost_[iCol];
+-  }
++  // TRICERATOPS begin
++  if(lp_.use_blocks_){
++    for (HighsInt iCol : lp_.nonblock_variables_) {
++      if (basis_.nonbasicFlag_[iCol])
++        info_.primal_objective_value +=
++            info_.workValue_[iCol] * lp_.col_cost_[iCol];
++    }
++  } else {
++  // TRICERATOPS end
++    for (HighsInt iCol = 0; iCol < lp_.num_col_; iCol++) {
++      if (basis_.nonbasicFlag_[iCol])
++        info_.primal_objective_value +=
++            info_.workValue_[iCol] * lp_.col_cost_[iCol];
++    }
++  }  // TRICERATOPS
+   info_.primal_objective_value *= cost_scale_;
+   // Objective value calculation is done using primal values and
+   // original costs so offset is vanilla
+@@ -1942,11 +2191,28 @@
+   analysis_.simplexTimerStart(ComputeDuObjClock);
+   info_.dual_objective_value = 0;
+   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
+-  for (HighsInt iCol = 0; iCol < num_tot; iCol++) {
+-    if (basis_.nonbasicFlag_[iCol])
+-      info_.dual_objective_value +=
++  // TRICERATOPS begin
++
++
++  if(lp_.use_blocks_){
++    for (HighsInt iCol : lp_.nonblock_variables_) {
++      if (basis_.nonbasicFlag_[iCol])
++        info_.dual_objective_value +=
+           info_.workValue_[iCol] * info_.workDual_[iCol];
+-  }
++    }
++    for (HighsInt iCol = lp_.num_col_; iCol < num_tot; iCol++) {
++      if (basis_.nonbasicFlag_[iCol])
++        info_.dual_objective_value +=
++          info_.workValue_[iCol] * info_.workDual_[iCol];
++    }
++  } else {
++  // TRICERATOPS end
++    for (HighsInt iCol = 0; iCol < num_tot; iCol++) {
++      if (basis_.nonbasicFlag_[iCol])
++        info_.dual_objective_value +=
++          info_.workValue_[iCol] * info_.workDual_[iCol];
++    }
++  }  // TRICERATOPS
+   info_.dual_objective_value *= cost_scale_;
+   if (phase != 1) {
+     // In phase 1 the dual objective has no objective
+@@ -2315,10 +2581,77 @@
+ }
+ 
+ void HEkk::zeroBasicDuals() {
++  lazyUpdateWorkDual();  // TRICERATOPS
+   for (HighsInt iRow = 0; iRow < lp_.num_row_; iRow++)
+     info_.workDual_[basis_.basicIndex_[iRow]] = 0;
+ }
+ 
++// TRICERATOPS begin
++void HEkk::lazyUpdateAlphaRow(HVector& row_ap_local){
++  if (!this->lp_.use_blocks_) return;
++  if (!this->CustomLazyAlphaUpdateNeeded) return;
++  this->CustomLazyAlphaUpdateNeeded = false;
++
++  this->analysis_.simplexTimerStart(LazyUpdateWorkDualClock);
++  for (Custom::PWLBlock& block : this->lp_.pwl_blocks_) {
++    if (block.status == Custom::BlockStatus::cInitialized) continue;  // no basic lambda: nothing to evaluate, later blocks still need the update
++    block.eval_alpha_row(row_ap_local, this->basis_.nonbasicFlag_);
++  }
++  this->analysis_.simplexTimerStop(LazyUpdateWorkDualClock);
++}
++
++// The dual simplex does not maintain the block duals, so it solves the LP
++// without block structure. The row-wise matrix is not kept up to date in
++// block mode, hence it is rebuilt.
++bool HEkk::suspendBlocks() {
++  if (!lp_.use_blocks_) return false;
++  lp_.use_blocks_ = false;
++  status_.has_ar_matrix = false;
++  initialisePartitionedRowwiseMatrix();
++  return true;
++}
++
++void HEkk::resumeBlocks() {
++  lp_.use_blocks_ = true;
++  syncBlockBasis();
++}
++
++// The blocks keep their own record of their basic lambda columns
++// (basis_index1..3) and of the cached position on the hull, updated in every
++// basis change. When basis_ is replaced as a whole (backtracking, resuming
++// after the dual simplex) this record must be rebuilt, otherwise the block
++// pricing works with the basic columns of another basis.
++void HEkk::syncBlockBasis() {
++  for (auto& block : lp_.pwl_blocks_) {
++    block.clear_basis();
++    block.y_cache_lower = -1;
++    block.y_cache_upper = -1;
++  }
++  for (HighsInt iVar : basis_.basicIndex_) {
++    if (iVar >= lp_.num_col_) continue;
++    const HighsInt block_idx = lp_.col_block_idx_[iVar];
++    if (block_idx >= 0) lp_.pwl_blocks_[block_idx].add_basis_index(iVar);
++  }
++  // CustomLazyUpdateNeeded is left alone: after a backtrack the rebuild
++  // recomputes the duals, and after the dual simplex (resumeBlocks) workDual_
++  // is correct while y_block is stale, so a lazy update would overwrite the
++  // correct reduced costs of the block columns.
++}
++
++void HEkk::lazyUpdateWorkDual(){
++  if (!this->lp_.use_blocks_) return;
++  if (!this->CustomLazyUpdateNeeded) return;
++  this->CustomLazyUpdateNeeded = false;
++
++  this->analysis_.simplexTimerStart(LazyUpdateWorkDualClock);
++  for (Custom::PWLBlock& block : this->lp_.pwl_blocks_) {
++    if (block.status == Custom::BlockStatus::cInitialized) continue;  // no basic lambda: nothing to evaluate, later blocks still need the update
++    block.eval_work_dual(this->info_.workDual_, this->basis_.nonbasicFlag_);
++  }
++  this->analysis_.simplexTimerStop(LazyUpdateWorkDualClock);
++}
++
++// TRICERATOPS end
+ void HEkk::setNonbasicMove() {
+   const bool have_solution = false;
+   // Don't have a simplex basis since nonbasicMove is not set up.
+@@ -2395,6 +2728,7 @@
+   info_.workCost_.resize(num_tot);
+   info_.workDual_.resize(num_tot);
+   info_.workShift_.resize(num_tot);
++  noteWorkShiftBulkChange();  // TRICERATOPS
+ 
+   info_.workLower_.resize(num_tot);
+   info_.workUpper_.resize(num_tot);
+@@ -2601,42 +2935,119 @@
+ 
+     const double base =
+         info_.primal_simplex_bound_perturbation_multiplier * 5e-7;
+-    for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
+-      double lower = info_.workLower_[iVar];
+-      double upper = info_.workUpper_[iVar];
+-      const bool fixed = lower == upper;
+-      // Don't perturb bounds of nonbasic fixed variables as they stay nonbasic
+-      if (basis_.nonbasicFlag_[iVar] == kNonbasicFlagTrue && fixed) continue;
+-      double random_value = info_.numTotRandomValue_[iVar];
+-      if (lower > -kHighsInf) {
+-        if (lower < -1) {
+-          lower -= random_value * base * (-lower);
+-        } else if (lower < 1) {
+-          lower -= random_value * base;
+-        } else {
+-          lower -= random_value * base * lower;
++    // TRICERATOPS begin
++    if (this->lp_.use_blocks_) {
++      for (HighsInt iVar : this->lp_.nonblock_variables_) {
++        double lower = info_.workLower_[iVar];
++        double upper = info_.workUpper_[iVar];
++        const bool fixed = lower == upper;
++        // Don't perturb bounds of nonbasic fixed variables as they stay nonbasic
++        if ((basis_.nonbasicFlag_[iVar] == kNonbasicFlagTrue && fixed)) continue;
++        double random_value = info_.numTotRandomValue_[iVar];
++        if (lower > -kHighsInf) {
++          if (lower < -1) {
++            lower -= random_value * base * (-lower);
++          } else if (lower < 1) {
++            lower -= random_value * base;
++          } else {
++            lower -= random_value * base * lower;
++          }
++          info_.workLower_[iVar] = lower;
++        }
++        if (upper < kHighsInf) {
++          if (upper < -1) {
++            upper += random_value * base * (-upper);
++          } else if (upper < 1) {
++            upper += random_value * base;
++          } else {
++            upper += random_value * base * upper;
++          }
++          info_.workUpper_[iVar] = upper;
++        }
++        info_.workRange_[iVar] = info_.workUpper_[iVar] - info_.workLower_[iVar];
++        if (basis_.nonbasicFlag_[iVar] == kNonbasicFlagFalse) continue;
++        // Set values of nonbasic variables
++        if (basis_.nonbasicMove_[iVar] > 0) {
++          info_.workValue_[iVar] = lower;
++        } else if (basis_.nonbasicMove_[iVar] < 0) {
++          info_.workValue_[iVar] = upper;
+         }
+-        info_.workLower_[iVar] = lower;
+       }
+-      if (upper < kHighsInf) {
+-        if (upper < -1) {
+-          upper += random_value * base * (-upper);
+-        } else if (upper < 1) {
+-          upper += random_value * base;
+-        } else {
+-          upper += random_value * base * upper;
++      for (HighsInt iVar : this->lp_.nonblock_logicals_) {
++        double lower = info_.workLower_[iVar];
++        double upper = info_.workUpper_[iVar];
++        const bool fixed = lower == upper;
++        // Don't perturb bounds of nonbasic fixed variables as they stay nonbasic
++        if ((basis_.nonbasicFlag_[iVar] == kNonbasicFlagTrue && fixed)) continue;
++        double random_value = info_.numTotRandomValue_[iVar];
++        if (lower > -kHighsInf) {
++          if (lower < -1) {
++            lower -= random_value * base * (-lower);
++          } else if (lower < 1) {
++            lower -= random_value * base;
++          } else {
++            lower -= random_value * base * lower;
++          }
++          info_.workLower_[iVar] = lower;
++        }
++        if (upper < kHighsInf) {
++          if (upper < -1) {
++            upper += random_value * base * (-upper);
++          } else if (upper < 1) {
++            upper += random_value * base;
++          } else {
++            upper += random_value * base * upper;
++          }
++          info_.workUpper_[iVar] = upper;
++        }
++        info_.workRange_[iVar] = info_.workUpper_[iVar] - info_.workLower_[iVar];
++        if (basis_.nonbasicFlag_[iVar] == kNonbasicFlagFalse) continue;
++        // Set values of nonbasic variables
++        if (basis_.nonbasicMove_[iVar] > 0) {
++          info_.workValue_[iVar] = lower;
++        } else if (basis_.nonbasicMove_[iVar] < 0) {
++          info_.workValue_[iVar] = upper;
+         }
+-        info_.workUpper_[iVar] = upper;
+       }
+-      info_.workRange_[iVar] = info_.workUpper_[iVar] - info_.workLower_[iVar];
+-      if (basis_.nonbasicFlag_[iVar] == kNonbasicFlagFalse) continue;
+-      // Set values of nonbasic variables
+-      if (basis_.nonbasicMove_[iVar] > 0) {
+-        info_.workValue_[iVar] = lower;
+-      } else if (basis_.nonbasicMove_[iVar] < 0) {
+-        info_.workValue_[iVar] = upper;
++    } else {
++    // TRICERATOPS end
++      for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
++        double lower = info_.workLower_[iVar];
++        double upper = info_.workUpper_[iVar];
++        const bool fixed = lower == upper;
++        // Don't perturb bounds of nonbasic fixed variables as they stay nonbasic
++        if ((basis_.nonbasicFlag_[iVar] == kNonbasicFlagTrue && fixed)) continue;  // TRICERATOPS
++        double random_value = info_.numTotRandomValue_[iVar];
++        if (lower > -kHighsInf) {
++          if (lower < -1) {
++            lower -= random_value * base * (-lower);
++          } else if (lower < 1) {
++            lower -= random_value * base;
++          } else {
++            lower -= random_value * base * lower;
++          }
++          info_.workLower_[iVar] = lower;
++        }
++        if (upper < kHighsInf) {
++          if (upper < -1) {
++            upper += random_value * base * (-upper);
++          } else if (upper < 1) {
++            upper += random_value * base;
++          } else {
++            upper += random_value * base * upper;
++          }
++          info_.workUpper_[iVar] = upper;
++        }
++        info_.workRange_[iVar] = info_.workUpper_[iVar] - info_.workLower_[iVar];
++        if (basis_.nonbasicFlag_[iVar] == kNonbasicFlagFalse) continue;
++        // Set values of nonbasic variables
++        if (basis_.nonbasicMove_[iVar] > 0) {
++          info_.workValue_[iVar] = lower;
++        } else if (basis_.nonbasicMove_[iVar] < 0) {
++          info_.workValue_[iVar] = upper;
++        }
+       }
+-    }
++    }  // TRICERATOPS
+     for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+       HighsInt iVar = basis_.basicIndex_[iRow];
+       info_.baseLower_[iRow] = info_.workLower_[iVar];
+@@ -2693,6 +3104,7 @@
+ 
+ void HEkk::initialiseLpColCost() {
+   double cost_scale_factor = pow(2.0, options_->cost_scale_factor);
++  noteWorkShiftBulkChange();  // TRICERATOPS
+   for (HighsInt iCol = 0; iCol < lp_.num_col_; iCol++) {
+     info_.workCost_[iCol] =
+         (HighsInt)lp_.sense_ * cost_scale_factor * lp_.col_cost_[iCol];
+@@ -2701,6 +3113,7 @@
+ }
+ 
+ void HEkk::initialiseLpRowCost() {
++  noteWorkShiftBulkChange();  // TRICERATOPS
+   for (HighsInt iCol = lp_.num_col_; iCol < lp_.num_col_ + lp_.num_row_;
+        iCol++) {
+     info_.workCost_[iCol] = 0;
+@@ -2801,6 +3214,17 @@
+   HighsInt num_row = lp_.num_row_;
+   const double local_row_ep_density = (double)row_ep.count / num_row;
+   updateOperationResultDensity(local_row_ep_density, info_.row_ep_density);
++  // TRICERATOPS begin
++  if (lp_.use_blocks_){
++    for(size_t block_idx = 0; block_idx < lp_.pwl_blocks_.size(); block_idx++){
++      Custom::PWLBlock* block = &lp_.pwl_blocks_[block_idx];
++      HighsInt cnt = 0;
++      for (HighsInt cons_idx = block->cons_indices[0]; cons_idx <= block->cons_indices[2]; cons_idx++) {
++        block->y_block_unit[cnt++] = row_ep.array[cons_idx];
++      }
++    }
++  }
++  // TRICERATOPS end
+   analysis_.simplexTimerStop(BtranClock);
+ }
+ 
+@@ -2819,6 +3243,17 @@
+     analysis_.operationRecordAfter(kSimplexNlaBtranFull, buffer);
+   const double local_dual_col_density = (double)buffer.count / lp_.num_row_;
+   updateOperationResultDensity(local_dual_col_density, info_.dual_col_density);
++  // TRICERATOPS begin
++  if (lp_.use_blocks_){
++    for(size_t block_idx = 0; block_idx < lp_.pwl_blocks_.size(); block_idx++){
++      Custom::PWLBlock* block = &lp_.pwl_blocks_[block_idx];
++      HighsInt cnt = 0;
++      for (HighsInt cons_idx = block->cons_indices[0]; cons_idx <= block->cons_indices[2]; cons_idx++) {
++        block->y_block[cnt++] = - buffer.array[cons_idx];
++      }
++    }
++  }
++  // TRICERATOPS end
+   analysis_.simplexTimerStop(BtranFullClock);
+ }
+ 
+@@ -2866,7 +3301,21 @@
+   row_ap.clear();
+   if (use_col_price) {
+     // Perform column-wise PRICE
+-    lp_.a_matrix_.priceByColumn(quad_precision, row_ap, row_ep, debug_report);
++    // TRICERATOPS begin
++    if (lp_.use_blocks_ && this->exit_algorithm_ == SimplexAlgorithm::kPrimal){
++      analysis_.simplexTimerStart(CustomPriceClock);
++      lp_.priceByColumnWithLp(quad_precision, row_ap, row_ep, this->info_, debug_report);
++      this->CustomLazyAlphaUpdateNeeded = true;
++      analysis_.simplexTimerStop(CustomPriceClock);
++    } else if (lp_.use_blocks_ && this->exit_algorithm_ == SimplexAlgorithm::kDual) {
++      // The dual simplex prices all columns
++      analysis_.simplexTimerStart(PriceDualClock);
++      lp_.a_matrix_.priceByColumn(quad_precision, row_ap, row_ep, debug_report);
++      analysis_.simplexTimerStop(PriceDualClock);
++    } else {
++      lp_.a_matrix_.priceByColumn(quad_precision, row_ap, row_ep, debug_report);
++    }
++    // TRICERATOPS end
+   } else if (use_row_price_w_switch) {
+     // Perform hyper-sparse row-wise PRICE, but switch if the density of row_ap
+     // becomes extreme
+@@ -2883,9 +3332,18 @@
+     // variables, so zero these by exploiting the fact that, for basic
+     // variables, nonbasicFlag[*]=0
+     const int8_t* nonbasicFlag = basis_.nonbasicFlag_.data();
+-    for (HighsInt iCol = 0; iCol < solver_num_col; iCol++)
+-      row_ap.array[iCol] *= nonbasicFlag[iCol];
++    // TRICERATOPS begin
++    if (lp_.use_blocks_ && this->exit_algorithm_ == SimplexAlgorithm::kPrimal){   
++      for (HighsInt iCol : lp_.nonblock_variables_){
++        row_ap.array[iCol] *= nonbasicFlag[iCol];
++      }
++    } else {
++      for (HighsInt iCol = 0; iCol < solver_num_col; iCol++){
++        row_ap.array[iCol] *= nonbasicFlag[iCol];
++      }
++    }
+   }
++    // TRICERATOPS end
+   // Update the record of average row_ap density
+   const double local_row_ap_density = (double)row_ap.count / solver_num_col;
+   updateOperationResultDensity(local_row_ap_density, info_.row_ap_density);
+@@ -2903,7 +3361,17 @@
+                                     expected_density);
+   }
+   const bool quad_precision = false;
+-  lp_.a_matrix_.priceByColumn(quad_precision, full_row, full_col);
++  // TRICERATOPS begin
++  if (lp_.use_blocks_ && exit_algorithm_ != SimplexAlgorithm::kDual){
++    analysis_.simplexTimerStart(CustomPriceClock);
++    lp_.priceByColumnWithLp(quad_precision, full_row, full_col, this->info_);
++    this->CustomLazyUpdateNeeded = true;
++    analysis_.simplexTimerStop(CustomPriceClock);
++  }
++  else {
++    lp_.a_matrix_.priceByColumn(quad_precision, full_row, full_col);
++  }
++  // TRICERATOPS end
+   if (analysis_.analyse_simplex_summary_data)
+     analysis_.operationRecordAfter(kSimplexNlaPriceFull, full_row);
+   analysis_.simplexTimerStop(PriceFullClock);
+@@ -2917,11 +3385,36 @@
+   HVector primal_col;
+   primal_col.setup(num_row);
+   primal_col.clear();
+-  for (HighsInt i = 0; i < num_col + num_row; i++) {
+-    if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
+-      lp_.a_matrix_.collectAj(primal_col, i, info_.workValue_[i]);
++  // TRICERATOPS begin
++  if(this->lp_.use_blocks_){
++    for (HighsInt i: this->lp_.nonblock_variables_) {
++      if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
++        lp_.a_matrix_.collectAj(primal_col, i, info_.workValue_[i]);
++      }
+     }
++    for (HighsInt i: this->lp_.nonblock_logicals_) {
++      if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
++        lp_.a_matrix_.collectAj(primal_col, i, info_.workValue_[i]);
++      }
++    }
++    for (HighsInt i: this->lp_.block_logicals_) {
++      if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
++        lp_.a_matrix_.collectAj(primal_col, i, info_.workValue_[i]);
++      }
++    }
++
++  } else {
++  // TRICERATOPS end
++    for (HighsInt i = 0; i < num_col + num_row; i++) {
++      if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
++        lp_.a_matrix_.collectAj(primal_col, i, info_.workValue_[i]);
++      }
++    }
++  // TRICERATOPS begin
+   }
++  
++  
++  // TRICERATOPS end
+   // It's possible that the buffer has no nonzeros, so performing
+   // FTRAN is unnecessary. Not much of a saving, but the zero density
+   // looks odd in the analysis!
+@@ -2968,24 +3461,72 @@
+   }
+   // Copy the costs in case the basic costs are all zero
+   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
+-  for (HighsInt i = 0; i < num_tot; i++)
+-    info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
++  // TRICERATOPS begin
++  if(this->lp_.use_blocks_ && exit_algorithm_ != SimplexAlgorithm::kDual){
++    for (HighsInt i : this->lp_.nonblock_variables_){
++      info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
++    }
++    for (HighsInt i : this->lp_.nonblock_logicals_){
++      info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
++    }
++    for (HighsInt i : this->lp_.block_logicals_){
++      info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
++    }
++    if (dual_col.count) {
++      fullBtran(dual_col);
++      // Create a local buffer for the values of reduced costs. Set it up
++      // again if the LP has changed size since, e.g. for the solve of the
++      // original LP after postsolve
++      if (dual_row_set && dual_row.size == lp_.num_col_) {
++        dual_row.clear();
++      } else {
++        dual_row.setup(lp_.num_col_);
++        dual_row_set = true;
++      }
++      fullPrice(dual_col, dual_row);
++      for (HighsInt i : this->lp_.nonblock_variables_)
++        info_.workDual_[i] -= dual_row.array[i];
++      for (HighsInt i = lp_.num_col_; i < num_tot; i++)
++        info_.workDual_[i] -= dual_col.array[i - lp_.num_col_];
++      if (exit_algorithm_ == SimplexAlgorithm::kDual) lazyUpdateWorkDual();
++      if (debug_compute_dual) {
++        debugComputeDual();
++        debugSimplexDualInfeasible("(new duals)", true);
++      }
++    } else {
++      for (auto& block : lp_.pwl_blocks_)
++        for (HighsInt cnt = 0; cnt < 3; cnt++) block.y_block[cnt] = 0.0;
++      CustomLazyUpdateNeeded = true;
++    }
+ 
+-  if (dual_col.count) {
+-    fullBtran(dual_col);
+-    // Create a local buffer for the values of reduced costs
+-    HVector dual_row;
+-    dual_row.setup(lp_.num_col_);
+-    fullPrice(dual_col, dual_row);
+-    for (HighsInt i = 0; i < lp_.num_col_; i++)
+-      info_.workDual_[i] -= dual_row.array[i];
+-    for (HighsInt i = lp_.num_col_; i < num_tot; i++)
+-      info_.workDual_[i] -= dual_col.array[i - lp_.num_col_];
+-    if (debug_compute_dual) {
+-      debugComputeDual();
+-      debugSimplexDualInfeasible("(new duals)", true);
++  } else {
++    for (HighsInt i = 0; i < num_tot; i++){
++      info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
++    }
++    if (dual_col.count) {
++      fullBtran(dual_col);
++      // Create a local buffer for the values of reduced costs, again if the
++      // LP has changed size since (fullPrice clears it)
++      if (!dual_row_set || dual_row.size != lp_.num_col_) {
++        dual_row.setup(lp_.num_col_);
++        dual_row_set = true;
++      }
++  // TRICERATOPS end
++      fullPrice(dual_col, dual_row);
++      for (HighsInt i = 0; i < lp_.num_col_; i++)
++        info_.workDual_[i] -= dual_row.array[i];
++      for (HighsInt i = lp_.num_col_; i < num_tot; i++)
++        info_.workDual_[i] -= dual_col.array[i - lp_.num_col_];
++      if (debug_compute_dual) {
++        debugComputeDual();
++        debugSimplexDualInfeasible("(new duals)", true);
++      }
+     }
++    // TRICERATOPS begin
++    if (lp_.use_blocks_) CustomLazyUpdateNeeded = false;
+   }
++
++    // TRICERATOPS end
+   // Indicate that the dual infeasibility information isn't known
+   info_.num_dual_infeasibilities = kHighsIllegalInfeasibilityCount;
+   info_.max_dual_infeasibility = kHighsIllegalInfeasibilityMeasure;
+@@ -3200,7 +3741,16 @@
+ void HEkk::updateMatrix(const HighsInt variable_in,
+                         const HighsInt variable_out) {
+   analysis_.simplexTimerStart(UpdateMatrixClock);
+-  ar_matrix_.update(variable_in, variable_out, lp_.a_matrix_);
++  // TRICERATOPS begin
++  if (lp_.use_blocks_) {
++    // With column PRICE the row-wise matrix is not used; keeping its
++    // partition costs a linear search in the block rows. Invalidate instead.
++    status_.has_ar_matrix = false;
++  }
++  else {
++    ar_matrix_.update(variable_in, variable_out, lp_.a_matrix_);
++  }
++  // TRICERATOPS end
+   //  assert(ar_matrix_.debugPartitionOk(basis_.nonbasicFlag_.data()));
+   analysis_.simplexTimerStop(UpdateMatrixClock);
+ }
+@@ -3243,28 +3793,30 @@
+   max_primal_infeasibility = 0;
+   sum_primal_infeasibility = 0;
+ 
+-  for (HighsInt i = 0; i < lp_.num_col_ + lp_.num_row_; i++) {
+-    if (basis_.nonbasicFlag_[i]) {
+-      // Nonbasic column
+-      double value = info_.workValue_[i];
+-      double lower = info_.workLower_[i];
+-      double upper = info_.workUpper_[i];
+-      // @primal_infeasibility calculation
+-      double primal_infeasibility = 0;
+-      if (value < lower - scaled_primal_feasibility_tolerance) {
+-        primal_infeasibility = lower - value;
+-      } else if (value > upper + scaled_primal_feasibility_tolerance) {
+-        primal_infeasibility = value - upper;
+-      }
+-      if (primal_infeasibility > 0) {
+-        if (primal_infeasibility > scaled_primal_feasibility_tolerance)
+-          num_primal_infeasibility++;
+-        max_primal_infeasibility =
+-            std::max(primal_infeasibility, max_primal_infeasibility);
+-        sum_primal_infeasibility += primal_infeasibility;
++  if (!lp_.use_blocks_){  // TRICERATOPS
++    for (HighsInt i = 0; i < lp_.num_col_ + lp_.num_row_; i++) {
++      if (basis_.nonbasicFlag_[i]) {
++        // Nonbasic column
++        double value = info_.workValue_[i];
++        double lower = info_.workLower_[i];
++        double upper = info_.workUpper_[i];
++        // @primal_infeasibility calculation
++        double primal_infeasibility = 0;
++        if (value < lower - scaled_primal_feasibility_tolerance) {
++          primal_infeasibility = lower - value;
++        } else if (value > upper + scaled_primal_feasibility_tolerance) {
++          primal_infeasibility = value - upper;
++        }
++        if (primal_infeasibility > 0) {
++          if (primal_infeasibility > scaled_primal_feasibility_tolerance)
++            num_primal_infeasibility++;
++          max_primal_infeasibility =
++              std::max(primal_infeasibility, max_primal_infeasibility);
++          sum_primal_infeasibility += primal_infeasibility;
++        }
+       }
+     }
+-  }
++  }  // TRICERATOPS
+   for (HighsInt i = 0; i < lp_.num_row_; i++) {
+     // Basic variable
+     double value = info_.baseValue_[i];
+@@ -3289,6 +3841,13 @@
+ }
+ 
+ void HEkk::computeSimplexDualInfeasible() {
++  // TRICERATOPS begin
++  if (lp_.use_blocks_){
++    info_.num_dual_infeasibilities = 0;
++    return;
++  }
++  lazyUpdateWorkDual();
++  // TRICERATOPS end
+   analysis_.simplexTimerStart(ComputeDuIfsClock);
+   // Computes num/max/sum of dual infeasibilities in phase 1 and phase
+   // 2 according to nonbasicMove. The bounds are only used to identify
+@@ -3336,6 +3895,7 @@
+   // primal variable at the bound corresponding to the sign of the
+   // dual so should only be used in dual phase 1 - where it's only
+   // used for reporting after rebuilds.
++  lazyUpdateWorkDual();  // TRICERATOPS
+   const double scaled_dual_feasibility_tolerance =
+       options_->dual_feasibility_tolerance;
+   HighsInt& num_dual_infeasibility =
+@@ -3467,8 +4027,11 @@
+ }
+ 
+ HighsStatus HEkk::returnFromEkkSolve(const HighsStatus return_status) {
+-  if (analysis_.analyse_simplex_time)
++  // TRICERATOPS begin
++  if (analysis_.analyse_simplex_time) {
+     analysis_.simplexTimerStop(SimplexTotalClock);
++  }
++  // TRICERATOPS end
+   // Restore any modified development or timing settings and analyse
+   // solver timing
+   if (debug_solve_report_) debugReporting(1);
+@@ -3875,25 +4438,45 @@
+   btran_solution.assign(num_row, 0);
+   for (size_t iX = 0; iX < solution_value.size(); iX++)
+     btran_solution[solution_index[iX]] = solution_value[iX];
+-  vector<double> btran_scattered_rhs;
+-  btran_scattered_rhs.assign(num_col + num_row, 0);
+-  for (size_t iX = 0; iX < solution_value.size(); iX++) {
+-    HighsInt iRow = solution_index[iX];
+-    for (HighsInt iEl = ar_matrix.p_end_[iRow];
+-         iEl < ar_matrix.start_[iRow + 1]; iEl++) {
+-      HighsInt iCol = ar_matrix.index_[iEl];
+-      btran_scattered_rhs[iCol] += ar_matrix.value_[iEl] * solution_value[iX];
+-    }
+-    HighsInt iCol = num_col + iRow;
+-    if (this->basis_.nonbasicFlag_[iCol] == 0)
+-      btran_scattered_rhs[iCol] = solution_value[iX];
+-  }
+-  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+-    HighsInt iCol = basic_index[iRow];
+-    if (btran_scattered_rhs[iCol] == 0) continue;
+-    btran_rhs.array[iRow] = btran_scattered_rhs[iCol];
+-    btran_rhs.index[btran_rhs.count++] = iRow;
+-  }
++  // TRICERATOPS begin
++  if (this->lp_.use_blocks_) {
++    // ar_matrix_ is not maintained in block mode, so form the BTRAN
++    // RHS B^T s column-wise over the basic columns.
++    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
++      const HighsInt iCol = basic_index[iRow];
++      double value = 0;
++      if (iCol < num_col) {
++        for (HighsInt iEl = a_matrix.start_[iCol]; iEl < a_matrix.start_[iCol + 1]; iEl++)
++          value += a_matrix.value_[iEl] * btran_solution[a_matrix.index_[iEl]];
++      } else {
++        value = btran_solution[iCol - num_col];
++      }
++      if (value == 0) continue;
++      btran_rhs.array[iRow] = value;
++      btran_rhs.index[btran_rhs.count++] = iRow;
++    }
++  } else {
++  // TRICERATOPS end
++    vector<double> btran_scattered_rhs;
++    btran_scattered_rhs.assign(num_col + num_row, 0);
++    for (size_t iX = 0; iX < solution_value.size(); iX++) {
++      HighsInt iRow = solution_index[iX];
++      for (HighsInt iEl = ar_matrix.p_end_[iRow];
++           iEl < ar_matrix.start_[iRow + 1]; iEl++) {
++        HighsInt iCol = ar_matrix.index_[iEl];
++        btran_scattered_rhs[iCol] += ar_matrix.value_[iEl] * solution_value[iX];
++      }
++      HighsInt iCol = num_col + iRow;
++      if (this->basis_.nonbasicFlag_[iCol] == 0)
++        btran_scattered_rhs[iCol] = solution_value[iX];
++    }
++    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
++      HighsInt iCol = basic_index[iRow];
++      if (btran_scattered_rhs[iCol] == 0) continue;
++      btran_rhs.array[iRow] = btran_scattered_rhs[iCol];
++      btran_rhs.index[btran_rhs.count++] = iRow;
++    }
++  }  // TRICERATOPS
+ 
+   const double expected_density = solution_num_nz * info_.col_aq_density;
+   ftran(ftran_rhs, expected_density);
+@@ -4402,3 +4985,5 @@
+   this->sign = kNoRaySign;
+   this->value.clear();
+ }
++
++
+--- a/highs/simplex/HEkk.h
++++ b/highs/simplex/HEkk.h
+@@ -18,6 +18,10 @@
+ #include "util/HighsHash.h"
+ #include "util/HighsRandom.h"
+ 
++// TRICERATOPS begin
++#include <map>
++
++// TRICERATOPS end
+ class HighsLpSolverObject;
+ 
+ class HEkk {
+@@ -124,7 +128,7 @@
+                          HVector& residual, double& residual_norm);
+ 
+   HighsSolution getSolution();
+-  HighsBasis getHighsBasis(HighsLp& use_lp) const;
++  HighsBasis getHighsBasis(HighsLp& use_lp);  // TRICERATOPS
+ 
+   const SimplexBasis& getSimplexBasis() { return basis_; }
+   double computeBasisCondition(const HighsLp& lp, const bool exact = false,
+@@ -142,7 +146,40 @@
+   std::string simplexStrategyToString(const HighsInt simplex_strategy) const;
+ 
+   void zeroBasicDuals();
++  
++  // TRICERATOPS begin
++  void lazyUpdateWorkDual();
++  bool CustomLazyUpdateNeeded = false;
++  bool suspendBlocks();
++  void resumeBlocks();
++  // Rebuild the basic columns of every block from basis_
++  void syncBlockBasis();
++  bool primal_taboo_exit_with_blocks_ = false;
++  void lazyUpdateAlphaRow(HVector&);
++  bool CustomLazyAlphaUpdateNeeded = false;
++  HVector dual_row;
++  bool dual_row_set = false;
++  // Wall-clock time of the primal simplex in iterate(), rebuild()
++  // and the dual clean-up, summed over the run. The rest of the run time is
++  // setup and teardown.
++  double primal_iterate_time_ = 0;
++  double primal_rebuild_time_ = 0;
++  double primal_cleanup_time_ = 0;
++  // Entries of info_.workShift_ and scattered_dual_edge_weight_
++  // written since the last putBacktrackingBasis, which then copies only
++  // these instead of both vectors. After a bulk change it copies the whole
++  // vector.
++  void noteWorkShiftChange(const HighsInt iVar);
++  void noteWorkShiftBulkChange();
++  void noteScatteredEdgeWeightChange(const HighsInt iVar);
++  void noteScatteredEdgeWeightBulkChange();
++  std::vector<HighsInt> work_shift_changed_;
++  bool work_shift_bulk_change_ = true;
++  std::vector<HighsInt> scattered_edge_weight_changed_;
++  bool scattered_edge_weight_bulk_change_ = true;
++
+ 
++  // TRICERATOPS end
+   // Interface methods
+   void appendColsToVectors(const HighsInt num_new_col,
+                            const vector<double>& colCost,
+@@ -172,7 +209,7 @@
+   HighsDebugStatus debugNlaCheckInvert(
+       const std::string message, const HighsInt alt_debug_level = -1) const;
+   bool debugNlaScalingOk(const HighsLp& lp) const;
+-
++  
+   // Data members
+   HighsCallback* callback_;
+   HighsOptions* options_;
+@@ -262,6 +299,7 @@
+ 
+   HighsSimplexStats simplex_stats_;
+ 
++
+  private:
+   bool isUnconstrainedLp() const;
+   void initialiseForSolve();
+@@ -401,7 +439,7 @@
+   bool debugOneNonbasicMoveVsWorkArraysOk(const HighsInt var) const;
+ 
+   HighsDebugStatus debugNonbasicFreeColumnSet(
+-      const HighsInt num_free_col, const HSet nonbasic_free_col_set) const;
++      const HighsInt num_free_col, const HSet& nonbasic_free_col_set) const;  // TRICERATOPS
+   HighsDebugStatus debugRowMatrix() const;
+   HighsDebugStatus devDebugDualSteepestEdgeWeights(const std::string message);
+   HighsDebugStatus debugDualSteepestEdgeWeights(
+@@ -414,6 +452,8 @@
+   friend class HEkkDual;
+   friend class HEkkDualRow;
+   friend class HEkkDualRHS;  // For  HEkkDualRHS::assessOptimality
++
++
+ };
+ 
+ #endif /* SIMPLEX_HEKK_H_ */
+--- a/highs/simplex/HEkkDebug.cpp
++++ b/highs/simplex/HEkkDebug.cpp
+@@ -1431,7 +1431,7 @@
+ }
+ 
+ HighsDebugStatus HEkk::debugNonbasicFreeColumnSet(
+-    const HighsInt num_free_col, const HSet nonbasic_free_col_set) const {
++    const HighsInt num_free_col, const HSet& nonbasic_free_col_set) const {  // TRICERATOPS
+   const HighsOptions& options = *(this->options_);
+   if (options.highs_debug_level < kHighsDebugLevelCheap)
+     return HighsDebugStatus::kNotChecked;
+--- a/highs/simplex/HEkkDual.cpp
++++ b/highs/simplex/HEkkDual.cpp
+@@ -145,6 +145,7 @@
+     // all. Also ensure that the scattering vector is the right size
+     ekk_instance_.dual_edge_weight_.assign(solver_num_row, 1.0);
+     ekk_instance_.scattered_dual_edge_weight_.resize(solver_num_tot);
++    ekk_instance_.noteScatteredEdgeWeightBulkChange();  // TRICERATOPS
+     if (edge_weight_mode == EdgeWeightMode::kSteepestEdge) {
+       // Intending to using dual steepest edge weights
+       //
+@@ -184,6 +185,7 @@
+   }
+   // Resize the copy of scattered edge weights for backtracking
+   info.backtracking_basis_edge_weight_.resize(solver_num_tot);
++  ekk_instance_.noteScatteredEdgeWeightBulkChange();  // TRICERATOPS
+ 
+   if (perturb_costs) {
+     // Compute the dual values with perturbed costs
+@@ -1044,7 +1046,10 @@
+   //  kHighsDebugLevelExpensive;
+   ekk_instance_.debugNlaCheckInvert("HEkkDual::rebuild", alt_debug_level);
+ 
+-  if (!ekk_instance_.status_.has_ar_matrix) {
++  // TRICERATOPS begin
++  // With block structure the row-wise matrix is not maintained
++  if (!ekk_instance_.status_.has_ar_matrix && !ekk_instance_.lp_.use_blocks_) {
++  // TRICERATOPS end
+     // Don't have the row-wise matrix, so reinitialise it
+     //
+     // Should only happen when backtracking
+@@ -1155,8 +1160,12 @@
+   ekk_instance_.initialiseBound(SimplexAlgorithm::kDual, solve_phase);
+   // Possibly take a copy of the original duals before recomputing them
+   vector<double> original_workDual;
+-  if (ekk_instance_.options_->highs_debug_level > kHighsDebugLevelCheap)
++  // TRICERATOPS begin
++  if (ekk_instance_.options_->highs_debug_level > kHighsDebugLevelCheap){
++    ekk_instance_.lazyUpdateWorkDual();
+     original_workDual = info.workDual_;
++  }
++  // TRICERATOPS end
+   // Compute the dual values
+   ekk_instance_.computeDual();
+   // Possibly analyse the change in duals
+@@ -1426,6 +1435,7 @@
+     dualRHS.chooseNormal(&row_out);
+     if (row_out == kNoRowChosen) {
+       // No index found so may be dual optimal.
++
+       rebuild_reason = kRebuildReasonPossiblyOptimal;
+       return;
+     }
+@@ -2193,6 +2203,29 @@
+   // contribution from forming row_ep = B^{-T}e_p.
+   ekk_instance_.total_synthetic_tick_ += col_aq.synthetic_tick;
+   ekk_instance_.total_synthetic_tick_ += DSE_Vector->synthetic_tick;
++  // TRICERATOPS begin
++  if (this->ekk_instance_.lp_.use_blocks_) {
++    // Update the basic columns recorded by the blocks
++    Custom::VariableType in_bt = this->ekk_instance_.lp_.col_block_type_[variable_in];
++    Custom::VariableType out_bt;
++    if (variable_out >= this->ekk_instance_.lp_.num_col_) {
++      out_bt = Custom::VariableType::cNonblock;
++    }
++    else {
++      out_bt = this->ekk_instance_.lp_.col_block_type_[variable_out];
++    }
++    if (out_bt == Custom::VariableType::cExtreme) {
++      HighsInt out_block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_out];
++      Custom::PWLBlock* out_block = &(this->ekk_instance_.lp_.pwl_blocks_[out_block_idx]);
++      out_block->remove_basis_index(variable_out);
++    }
++    if (in_bt == Custom::VariableType::cExtreme) {
++      HighsInt in_block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_in];
++      Custom::PWLBlock* in_block = &(this->ekk_instance_.lp_.pwl_blocks_[in_block_idx]);
++      in_block->add_basis_index(variable_in);
++    }
++  }
++  // TRICERATOPS end
+ }
+ 
+ // Record the shift in the cost of a particular column
+@@ -2203,6 +2236,7 @@
+   if (!amount) return;
+   double use_amount = amount;
+   info.workShift_[iCol] = use_amount;
++  ekk_instance_.noteWorkShiftChange(iCol);  // TRICERATOPS
+   // Analysis
+   const double shift = fabs(use_amount);
+   analysis->net_num_single_cost_shift++;
+@@ -2215,8 +2249,12 @@
+ void HEkkDual::shiftBack(const HighsInt iCol) {
+   HighsSimplexInfo& info = ekk_instance_.info_;
+   if (!info.workShift_[iCol]) return;
++  // TRICERATOPS begin
++  ekk_instance_.lazyUpdateWorkDual();
+   info.workDual_[iCol] -= info.workShift_[iCol];
+   info.workShift_[iCol] = 0;
++  ekk_instance_.noteWorkShiftChange(iCol);
++  // TRICERATOPS end
+   // Analysis
+   analysis->net_num_single_cost_shift--;
+ }
+@@ -2360,6 +2398,7 @@
+   const HighsInt num_tot = lp.num_col_ + lp.num_row_;
+   // Possibly verify that nonbasicMove is correct for fixed variables
+   // debugFixedNonbasicMove(ekk_instance_);
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
+     if (!basis.nonbasicFlag_[iVar]) continue;
+     // Nonbasic column
+@@ -2415,6 +2454,7 @@
+   double max_dual_infeasibility_for_shift = 0;
+   double sum_dual_infeasibilities_for_shift = 0;
+   const HighsInt num_tot = lp.num_col_ + lp.num_row_;
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
+     if (!basis.nonbasicFlag_[iVar]) continue;
+     // Nonbasic column
+@@ -2654,6 +2694,7 @@
+ }
+ 
+ void HEkkDual::exitPhase1ResetDuals() {
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   const HighsLp& lp = ekk_instance_.lp_;
+   const SimplexBasis& basis = ekk_instance_.basis_;
+   HighsSimplexInfo& info = ekk_instance_.info_;
+@@ -2777,6 +2818,7 @@
+ }
+ 
+ bool HEkkDual::reachedExactObjectiveBound() {
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   // Solving a minimization in dual simplex phase 2, and dual
+   // objective exceeds the prescribed upper bound. However, costs
+   // will be perturbed, so need to check whether exact dual
+--- a/highs/simplex/HEkkDualMulti.cpp
++++ b/highs/simplex/HEkkDualMulti.cpp
+@@ -954,6 +954,10 @@
+     // 4. Roll back cost
+     ekk_instance_.info_.workShift_[finish->variable_in] = 0;
+     ekk_instance_.info_.workShift_[finish->variable_out] = finish->shiftOut;
++    // TRICERATOPS begin
++    ekk_instance_.noteWorkShiftChange(finish->variable_in);
++    ekk_instance_.noteWorkShiftChange(finish->variable_out);
++    // TRICERATOPS end
+ 
+     // 5. The iteration count
+     ekk_instance_.iteration_count_--;
+--- a/highs/simplex/HEkkDualRHS.cpp
++++ b/highs/simplex/HEkkDualRHS.cpp
+@@ -436,6 +436,10 @@
+ void HEkkDualRHS::createInfeasList(double columnDensity) {
+   HighsInt numRow = ekk_instance_.lp_.num_row_;
+   double* dwork = ekk_instance_.scattered_dual_edge_weight_.data();
++  // TRICERATOPS begin
++  // dwork is used as workspace
++  ekk_instance_.noteScatteredEdgeWeightBulkChange();
++  // TRICERATOPS end
+ 
+   // 1. Build the full list
+   fill_n(workMark.data(), numRow, 0);
+--- a/highs/simplex/HEkkDualRow.cpp
++++ b/highs/simplex/HEkkDualRow.cpp
+@@ -27,6 +27,7 @@
+ void HEkkDualRow::setupSlice(HighsInt size) {
+   workSize = size;
+   workMove = ekk_instance_.basis_.nonbasicMove_.data();
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   workDual = ekk_instance_.info_.workDual_.data();
+   workRange = ekk_instance_.info_.workRange_.data();
+   work_devex_index = ekk_instance_.info_.devex_index_.data();
+@@ -95,6 +96,9 @@
+     const HighsInt move = workMove[iCol];
+     const double alpha = packValue[i] * move_out * move;
+     if (alpha > Ta) {
++      // TRICERATOPS begin
++      // workData holds the columns with positive (negative) alpha
++      // TRICERATOPS end
+       workData[workCount++] = make_pair(iCol, alpha);
+       const double relax = workDual[iCol] * move + Td;
+       if (workTheta * alpha > relax) workTheta = relax / alpha;
+@@ -529,6 +533,7 @@
+ }
+ 
+ void HEkkDualRow::updateFlip(HVector* bfrtColumn) {
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   double* workDual = ekk_instance_.info_.workDual_.data();
+   double dual_objective_value_change = 0;
+   bfrtColumn->clear();
+@@ -546,6 +551,7 @@
+ }
+ 
+ void HEkkDualRow::updateDual(double theta) {
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   analysis->simplexTimerStart(UpdateDualClock);
+   double* workDual = ekk_instance_.info_.workDual_.data();
+   double dual_objective_value_change = 0;
+--- a/highs/simplex/HEkkPrimal.cpp
++++ b/highs/simplex/HEkkPrimal.cpp
+@@ -15,6 +15,7 @@
+ #include "simplex/SimplexTimer.h"
+ #include "util/HighsSort.h"
+ 
++
+ using std::min;
+ 
+ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
+@@ -129,6 +130,7 @@
+     return ekk_instance_.returnFromSolve(HighsStatus::kError);
+   // Resize the copy of scattered edge weights for backtracking
+   info.backtracking_basis_edge_weight_.resize(num_tot);
++  ekk_instance_.noteScatteredEdgeWeightBulkChange();  // TRICERATOPS
+ 
+   // The major solving loop
+   //
+@@ -151,7 +153,12 @@
+       solve_phase = num_primal_infeasibility > 0 ? kSolvePhase1 : kSolvePhase2;
+       if (info.backtracking_) {
+         // Backtracking
++        // TRICERATOPS begin
++        // initialiseCost overwrites the phase 1 cost array
++        resetPhase1Cost();
+         ekk_instance_.initialiseCost(SimplexAlgorithm::kPrimal, solve_phase);
++        work_cost_is_lp_ = true;
++        // TRICERATOPS end
+         ekk_instance_.initialiseNonbasicValueAndMove();
+         // Can now forget that we might have been backtracking
+         info.backtracking_ = false;
+@@ -236,9 +243,13 @@
+     // Look for scenarios when the major solving loop ends
+     if (solve_phase == kSolvePhaseTabooBasis) {
+       // Only basis change is taboo so return HighsStatus::kWarning
+-      highsLogDev(options.log_options, HighsLogType::kInfo,
+-                  "HEkkPrimal::solve Only basis change is taboo\n");
++      // TRICERATOPS begin
++      highsLogUser(options.log_options, HighsLogType::kInfo,
++                   "HEkkPrimal::solve Only basis change is taboo\n");
+       ekk_instance_.model_status_ = HighsModelStatus::kUnknown;
++      if (ekk_instance_.lp_.use_blocks_)
++        ekk_instance_.primal_taboo_exit_with_blocks_ = true;
++      // TRICERATOPS end
+       return ekk_instance_.returnFromSolve(HighsStatus::kWarning);
+     }
+     if (solve_phase == kSolvePhaseError) {
+@@ -253,8 +264,12 @@
+       // If infeasible, save the primal phase 1 dual values before
+       // they are overwritten with the duals for the original
+       // objective
+-      if (ekk_instance_.model_status_ == HighsModelStatus::kInfeasible)
++      // TRICERATOPS begin
++      if (ekk_instance_.model_status_ == HighsModelStatus::kInfeasible){
++        ekk_instance_.lazyUpdateWorkDual();
+         ekk_instance_.primal_phase1_dual_ = ekk_instance_.info_.workDual_;
++      }
++      // TRICERATOPS end
+       break;
+     }
+     if (solve_phase == kSolvePhaseOptimalCleanup) {
+@@ -276,10 +291,10 @@
+     ekk_instance_.model_status_ = HighsModelStatus::kOptimal;
+ 
+   if (solve_phase == kSolvePhaseOptimalCleanup) {
+-    highsLogDev(options.log_options, HighsLogType::kInfo,
+-                "HEkkPrimal:: Using dual simplex to try to clean up num / "
+-                "max / sum = %" HIGHSINT_FORMAT
+-                " / %g / %g primal infeasibilities\n",
++    highsLogUser(options.log_options, HighsLogType::kInfo,  // TRICERATOPS
++                 "HEkkPrimal:: Using dual simplex to try to clean up num / "
++                 "max / sum = %" HIGHSINT_FORMAT
++                 " / %g / %g primal infeasibilities\n",
+                 info.num_primal_infeasibilities, info.max_primal_infeasibility,
+                 info.sum_primal_infeasibilities);
+     ekk_instance_.computePrimalObjectiveValue();
+@@ -289,20 +304,36 @@
+     // unboundedness. Time/iteration limit return is, of course,
+     // possible, as are solver error
+     HighsStatus return_status = HighsStatus::kOk;
+-    analysis->simplexTimerStart(SimplexDualPhase2Clock);
++    // TRICERATOPS: 1 line of HiGHS 1.13.1 removed here
+     // Switch off any bound perturbation
+     double save_dual_simplex_cost_perturbation_multiplier =
+         info.dual_simplex_cost_perturbation_multiplier;
+     info.dual_simplex_cost_perturbation_multiplier = 0;
+     HighsInt simplex_strategy = info.simplex_strategy;
+     info.simplex_strategy = kSimplexStrategyDualPlain;
++    // TRICERATOPS begin
++    // Time the clean-up, less any primal simplex time inside it
++    const double cleanup_start_time = ekk_instance_.timer_->getWallTime();
++    const double timed_before = ekk_instance_.primal_iterate_time_ +
++                                ekk_instance_.primal_rebuild_time_ +
++                                ekk_instance_.primal_cleanup_time_;
+     HEkkDual dual_solver(ekk_instance_);
++    const bool blocks_suspended = ekk_instance_.suspendBlocks();
+     HighsStatus call_status = dual_solver.solve(true);
++    if (blocks_suspended) ekk_instance_.resumeBlocks();
++    const double timed_inside = ekk_instance_.primal_iterate_time_ +
++                                ekk_instance_.primal_rebuild_time_ +
++                                ekk_instance_.primal_cleanup_time_ -
++                                timed_before;
++    ekk_instance_.primal_cleanup_time_ +=
++        ekk_instance_.timer_->getWallTime() - cleanup_start_time -
++        timed_inside;
++    // TRICERATOPS end
+     // Restore any bound perturbation
+     info.dual_simplex_cost_perturbation_multiplier =
+         save_dual_simplex_cost_perturbation_multiplier;
+     info.simplex_strategy = simplex_strategy;
+-    analysis->simplexTimerStop(SimplexDualPhase2Clock);
++    // TRICERATOPS: 1 line of HiGHS 1.13.1 removed here
+     assert(ekk_instance_.called_return_from_solve_);
+     return_status = interpretCallStatus(options.log_options, call_status,
+                                         return_status, "HEkkDual::solve");
+@@ -383,6 +414,13 @@
+   dual_feasibility_tolerance =
+       ekk_instance_.options_->dual_feasibility_tolerance;
+   objective_target = ekk_instance_.options_->objective_target;
++  // TRICERATOPS begin
++  primal_correction_strategy =
++      ekk_instance_.options_->simplex_primal_correction_strategy;
++  stall_objective_ = 0;
++  stall_start_iteration_ = -1;
++  stall_perturbation_done_ = false;
++  // TRICERATOPS end
+ 
+   ekk_instance_.status_.has_primal_objective_value = false;
+   ekk_instance_.status_.has_dual_objective_value = false;
+@@ -400,6 +438,7 @@
+     // opacity
+     ekk_instance_.dual_edge_weight_.assign(num_row, 1.0);
+     ekk_instance_.scattered_dual_edge_weight_.resize(num_tot);
++    ekk_instance_.noteScatteredEdgeWeightBulkChange();  // TRICERATOPS
+   }
+   const HighsInt edge_weight_strategy =
+       ekk_instance_.options_->simplex_primal_edge_weight_strategy;
+@@ -429,6 +468,30 @@
+   // value isn't known. Indicate this so that when the value
+   // computed from scratch in build() isn't checked against the
+   // updated value
++  // TRICERATOPS begin
++
++  if (ekk_instance_.lp_.use_blocks_) {
++    for(size_t block_idx = 0; block_idx < ekk_instance_.lp_.pwl_blocks_.size(); block_idx++){
++      Custom::PWLBlock* block = &ekk_instance_.lp_.pwl_blocks_[block_idx];
++      block->clear_basis();
++    }
++
++    std::vector<HighsInt> cur_basis = ekk_instance_.basis_.basicIndex_;
++    for (HighsInt basis_idx : cur_basis){
++      if (ekk_instance_.lp_.use_blocks_ == false) break;
++      assert(basis_idx >= 0);
++      // Logical variables are not block columns
++      if (basis_idx >= ekk_instance_.lp_.num_col_) continue;
++      HighsInt block_idx = ekk_instance_.lp_.col_block_idx_[basis_idx];
++      // -1: not a block column; -2: non-extreme lambda, which can be basic
++      // after the dual cleanup and is not tracked by the block (as in
++      // HEkk::syncBlockBasis)
++      if (block_idx < 0) continue;
++      HighsStatus status = ekk_instance_.lp_.pwl_blocks_[block_idx].add_basis_index(basis_idx);
++    }
++  }
++  
++  // TRICERATOPS end
+   status.has_primal_objective_value = false;
+   status.has_dual_objective_value = false;
+   // Possibly bail out immediately if iteration limit is current value
+@@ -445,7 +508,7 @@
+     // Rebuild
+     //
+     // solve_phase = kSolvePhaseError is set if the basis matrix is singular
+-    rebuild();
++    timedRebuild();  // TRICERATOPS
+     if (solve_phase == kSolvePhaseError) return;
+     if (solve_phase == kSolvePhaseUnknown) return;
+     if (ekk_instance_.bailout()) return;
+@@ -454,9 +517,8 @@
+     // solve_phase = kSolvePhase2 is set if no primal infeasibilities
+     // are found in rebuild(), in which case return for phase 2
+     if (solve_phase == kSolvePhase2) break;
+-
+     for (;;) {
+-      iterate();
++      timedIterate();  // TRICERATOPS
+       if (ekk_instance_.bailout()) return;
+       if (solve_phase == kSolvePhaseError) return;
+       assert(solve_phase == kSolvePhase1);
+@@ -529,6 +591,7 @@
+   highsLogDev(options.log_options, HighsLogType::kDetailed,
+               "primal-phase2-start\n");
+   phase2UpdatePrimal(true);
++  
+ 
+   // If there's no backtracking basis Save the initial basis in case of
+   // backtracking
+@@ -541,7 +604,7 @@
+     // Rebuild
+     //
+     // solve_phase = kSolvePhaseError is set if the basis matrix is singular
+-    rebuild();
++    timedRebuild();  // TRICERATOPS
+     if (solve_phase == kSolvePhaseError) return;
+     if (solve_phase == kSolvePhaseUnknown) return;
+     if (ekk_instance_.bailout()) return;
+@@ -552,12 +615,22 @@
+     if (solve_phase == kSolvePhase1) break;
+ 
+     for (;;) {
+-      iterate();
++      timedIterate();  // TRICERATOPS
+       if (ekk_instance_.bailout()) return;
+       if (solve_phase == kSolvePhaseError) return;
+       assert(solve_phase == kSolvePhase2);
+       if (rebuild_reason) break;
+     }
++    // TRICERATOPS begin
++
++    // After a stall of phase 2, switch the bound perturbation on;
++    // the rebuild at the top of the loop recomputes the primal values
++    if (phase2Stalled()) {
++      perturbAfterStall();
++      continue;
++    }
++
++    // TRICERATOPS end
+     // If the data are fresh from rebuild() and no flips have
+     // occurred, possibly break out of the outer loop to see what's
+     // occurred
+@@ -672,7 +745,7 @@
+   ekk_instance_.computePrimalObjectiveValue();
+   // Now that there's a new primal_objective_value, reset the updated
+   // value
+-  info.updated_primal_objective_value = info.primal_objective_value;
++  info.updated_primal_objective_value = info.primal_objective_value; 
+ 
+   //  if (!info.run_quiet) {
+   // Report the dual infeasibilities
+@@ -685,11 +758,78 @@
+   //  }
+ }
+ 
++// TRICERATOPS begin
++// Without bound perturbation, Dantzig pricing can cycle through
++// degenerate bases in phase 2 (millions of iterations at a constant
++// objective value). Called after every inner loop
++// of phase 2, i.e. at every rebuild: true once the objective value has not
++// changed for simplex_primal_stall_iterations iterations. Only with the bound
++// perturbation off and only once per solve; also without blocks, so that
++// lambda-MIP can run with the same perturbation policy as TRICERATOPS.
++bool HEkkPrimal::phase2Stalled() {
++  const HighsInt stall_iterations =
++      ekk_instance_.options_->simplex_primal_stall_iterations;
++  HighsSimplexInfo& info = ekk_instance_.info_;
++  if (stall_iterations <= 0 || stall_perturbation_done_ ||
++      info.bounds_perturbed ||
++      solve_phase != kSolvePhase2)
++    return false;
++  const double objective = info.updated_primal_objective_value;
++  const HighsInt iteration = ekk_instance_.iteration_count_;
++  const double tolerance = 1e-9 * std::max(1.0, std::fabs(stall_objective_));
++  if (stall_start_iteration_ < 0 ||
++      std::fabs(objective - stall_objective_) > tolerance) {
++    stall_objective_ = objective;
++    stall_start_iteration_ = iteration;
++    return false;
++  }
++  return iteration - stall_start_iteration_ >= stall_iterations;
++}
++
++// Switch on the bound perturbation of HiGHS for the non-block columns, as
++// in the arm with perturbation from the start (initialiseBound leaves the
++// block columns unperturbed). Bound shifts are dropped with it. The final
++// cleanup() removes the perturbation again, as usual.
++void HEkkPrimal::perturbAfterStall() {
++  HighsSimplexInfo& info = ekk_instance_.info_;
++  highsLogUser(ekk_instance_.options_->log_options, HighsLogType::kInfo,
++               "Primal stall: objective %.10g unchanged for %" HIGHSINT_FORMAT
++               " iterations (iteration %" HIGHSINT_FORMAT
++               "), switching bound perturbation on\n",
++               stall_objective_,
++               ekk_instance_.iteration_count_ - stall_start_iteration_,
++               ekk_instance_.iteration_count_);
++  stall_perturbation_done_ = true;
++  if (info.primal_simplex_bound_perturbation_multiplier == 0)
++    info.primal_simplex_bound_perturbation_multiplier = 1;
++  ekk_instance_.initialiseBound(SimplexAlgorithm::kPrimal, solve_phase, true);
++  ekk_instance_.initialiseNonbasicValueAndMove();
++  // Force a rebuild that recomputes the primal values from scratch
++  rebuild_reason = kRebuildReasonNo;
++  ekk_instance_.status_.has_fresh_rebuild = false;
++}
++
++void HEkkPrimal::timedRebuild() {
++  const double start_time = ekk_instance_.timer_->getWallTime();
++  rebuild();
++  ekk_instance_.primal_rebuild_time_ +=
++      ekk_instance_.timer_->getWallTime() - start_time;
++}
++
++void HEkkPrimal::timedIterate() {
++  const double start_time = ekk_instance_.timer_->getWallTime();
++  iterate();
++  ekk_instance_.primal_iterate_time_ +=
++      ekk_instance_.timer_->getWallTime() - start_time;
++}
++
++// TRICERATOPS end
+ void HEkkPrimal::rebuild() {
+   HighsSimplexInfo& info = ekk_instance_.info_;
+   HighsSimplexStatus& status = ekk_instance_.status_;
+   // Clear taboo flag from any bad basis changes
+   ekk_instance_.clearBadBasisChangeTabooFlag();
++  rejected_block_cols_.clear();  // TRICERATOPS
+ 
+   // Record whether the update objective value should be tested. If
+   // the objective value is known, then the updated objective value
+@@ -732,7 +872,10 @@
+     // Record the synthetic clock for INVERT, and zero it for UPDATE
+     ekk_instance_.resetSyntheticClock();
+   }
+-  if (!ekk_instance_.status_.has_ar_matrix) {
++  // TRICERATOPS begin
++  // With block structure the row-wise matrix is not maintained
++  if (!ekk_instance_.status_.has_ar_matrix && !ekk_instance_.lp_.use_blocks_) {
++  // TRICERATOPS end
+     // Don't have the row-wise matrix, so reinitialise it
+     //
+     // Should only happen when backtracking
+@@ -769,7 +912,10 @@
+     // No primal infeasibilities so in phase 2. Reset costs if was
+     // previously in phase 1
+     if (solve_phase == kSolvePhase1) {
+-      ekk_instance_.initialiseCost(SimplexAlgorithm::kPrimal, solve_phase);
++      // TRICERATOPS begin
++      // Restores the phase 2 costs by a swap where possible
++      leavePhase1Cost();
++      // TRICERATOPS end
+       solve_phase = kSolvePhase2;
+     }
+     ekk_instance_.computeDual();
+@@ -833,6 +979,7 @@
+   // Perform CHUZC
+   //
+   chuzc();
++
+   if (variable_in == -1) {
+     rebuild_reason = kRebuildReasonPossiblyOptimal;
+     return;
+@@ -987,6 +1134,10 @@
+   // Consider nonbasic free columns first
+   const HighsInt& num_nonbasic_free_col = nonbasic_free_col_set.count();
+   if (local_use_hyper_chuzc) {
++    // TRICERATOPS begin
++    // Hyper-sparse CHUZC is not adapted to block pricing
++    assert(!ekk_instance_.lp_.use_blocks_);
++    // TRICERATOPS end
+     if (!initialise_hyper_chuzc) hyperChooseColumn();
+     if (initialise_hyper_chuzc) {
+       analysis->simplexTimerStart(ChuzcHyperInitialiselClock);
+@@ -1041,6 +1192,10 @@
+     analysis->simplexTimerStart(ChuzcPrimalClock);
+     // Choose any attractive nonbasic free column
+     if (num_nonbasic_free_col) {
++      // TRICERATOPS begin
++      // No logical variable is free, so blocks need no change here.
++      // If we find a nonbasic free col, we simply take it and skip the rest
++      // TRICERATOPS end
+       const vector<HighsInt>& nonbasic_free_col_set_entry =
+           nonbasic_free_col_set.entry();
+       for (HighsInt ix = 0; ix < num_nonbasic_free_col; ix++) {
+@@ -1055,17 +1210,145 @@
+         }
+       }
+     }
+-    // Now look at other columns
+-    for (HighsInt iCol = 0; iCol < num_tot; iCol++) {
+-      double dual_infeasibility = -nonbasicMove[iCol] * workDual[iCol];
+-      if (dual_infeasibility > dual_feasibility_tolerance &&
+-          dual_infeasibility * dual_infeasibility >
+-              best_measure * edge_weight_[iCol]) {
+-        variable_in = iCol;
+-        best_measure =
+-            dual_infeasibility * dual_infeasibility / edge_weight_[iCol];
++    // TRICERATOPS begin
++    // Block
++    if(ekk_instance_.lp_.use_blocks_){
++      analysis->simplexTimerStart(ChuzcPrimalP2Clock);
++      std::vector<HighsInt> pricing_indices;
++      std::vector<double> pricing_values;
++      for(size_t block_idx = 0; block_idx < ekk_instance_.lp_.pwl_blocks_.size(); block_idx++){
++        Custom::PWLBlock* block = &ekk_instance_.lp_.pwl_blocks_[block_idx];
++        // cInitialized (no basic lambda in the block, e.g. at the logical
++        // starting basis) is allowed: the pricing uses only y_block
++        assert(block->status != Custom::BlockStatus::cError);
++        // Exclude 3-blocks in Phase 2
++        if (solve_phase == kSolvePhase2 && block->status == Custom::BlockStatus::cThreeBlock){
++          assert(block->basis_index1 > -1);
++          assert(block->basis_index2 > -1);
++          assert(block->basis_index3 > -1);
++          continue;
++        }
++
++        // Numerical test
++        double y_norm_sq = block->y_block[0]*block->y_block[0] + block->y_block[1]*block->y_block[1] + block->y_block[2]*block->y_block[2];
++        if (block->r_val * y_norm_sq <= dual_feasibility_tolerance*dual_feasibility_tolerance){
++          continue;
++        }
++
++        bool lower_chain = block->y_block[0] >= 0;
++        // Two-block cache disabled: the cached index can go stale (even basic)
++        // while the block basis is unchanged, giving false optimality
++        bool use_cache = false;
++
++        HighsInt debug_found_idx = -1;
++
++        // Caching for two-block
++        if (block->status == Custom::BlockStatus::cTwoBlock){
++          HighsInt v1_idx = block->basis_index1;
++          HighsInt v2_idx = block->basis_index2;
++          HighsInt& cache = lower_chain ? block->y_cache_lower : block->y_cache_upper;
++
++          if(this->ekk_instance_.info_.workCost_[v1_idx]) use_cache = false;
++          if(this->ekk_instance_.info_.workCost_[v2_idx]) use_cache = false;
++          
++          if(use_cache && cache >= 0) {
++            HighsInt min_idx = cache;
++            pricing_indices.push_back(min_idx);
++            pricing_values.push_back(-nonbasicMove[min_idx]*block->get_yta_flo(min_idx, ekk_instance_.lp_.a_matrix_));
++            continue;
++          }  
++        }
++
++        // Bisection on the sign of the increments
++        std::vector<std::tuple<double, double>>& chain = lower_chain ? block->inc_lower : block->inc_upper;
++        std::vector<HighsInt>& hull = lower_chain ? block->extreme_indices_lower : block->extreme_indices_upper;
++        HighsInt left = 0;
++        HighsInt right = (HighsInt) chain.size();
++        while(left < right){
++          HighsInt mid = (left + right)/2;
++          double t_val = std::get<0>(chain[mid])*block->y_block[0] + std::get<1>(chain[mid])*block->y_block[1];
++          if (t_val < 0){
++            left = mid + 1;
++          } else {
++            right = mid;
++          }
++        }
++        pricing_indices.push_back(hull[left]);
++        pricing_values.push_back(-nonbasicMove[hull[left]]*block->get_yta_flo(hull[left], ekk_instance_.lp_.a_matrix_));
++
++        
++        if (block->status == Custom::BlockStatus::cTwoBlock && use_cache){
++          HighsInt& cache = lower_chain ? block->y_cache_lower : block->y_cache_upper;
++          cache = hull[left];
++        }
++      }
++      // Iterate through all nonblock variables
++      for (HighsInt iCol : ekk_instance_.lp_.nonblock_variables_) {
++        double dual_infeasibility = -nonbasicMove[iCol] * workDual[iCol];
++        if (dual_infeasibility > dual_feasibility_tolerance &&
++            dual_infeasibility * dual_infeasibility >
++                best_measure * edge_weight_[iCol]) {
++          variable_in = iCol;
++          best_measure =
++              dual_infeasibility * dual_infeasibility / edge_weight_[iCol];
++        }
++      }
++      // Iterate through the relevant block variables
++      for (HighsInt i = 0; i < (HighsInt) pricing_indices.size(); i++) {
++        HighsInt iCol = pricing_indices[i];
++        // Taboo columns are excluded via workDual_, which block pricing ignores
++        bool taboo = false;
++        for (const auto& change : ekk_instance_.bad_basis_change_)
++          if (change.taboo && change.variable_in == iCol) taboo = true;
++        if (taboo) continue;
++        bool rejected = false;
++        for (HighsInt jCol : rejected_block_cols_)
++          if (jCol == iCol) rejected = true;
++        if (rejected) continue;
++        double dual_infeasibility = pricing_values[i];
++        if (dual_infeasibility > dual_feasibility_tolerance &&
++            dual_infeasibility * dual_infeasibility >
++                best_measure * edge_weight_[iCol]) {
++          variable_in = iCol;
++          best_measure =
++              dual_infeasibility * dual_infeasibility / edge_weight_[iCol];
++        }
++      }
++      // Iterate over all Phase 1 variables
++      for (HighsInt iCol : ekk_instance_.lp_.nonblock_logicals_) {
++        double dual_infeasibility = -nonbasicMove[iCol] * workDual[iCol];
++        if (dual_infeasibility > dual_feasibility_tolerance &&
++            dual_infeasibility * dual_infeasibility >
++                best_measure * edge_weight_[iCol]) {
++          variable_in = iCol;
++          best_measure =
++              dual_infeasibility * dual_infeasibility / edge_weight_[iCol];
++        }
++      }
++      analysis->simplexTimerStop(ChuzcPrimalP2Clock);
++    }
++    else {
++      // Without blocks: standard pricing
++      if (solve_phase == kSolvePhase2) {
++        analysis->simplexTimerStart(ChuzcPrimalP2Clock);
++      }
++    // TRICERATOPS end
++      for (HighsInt iCol = 0; iCol < num_tot; iCol++) {
++        double dual_infeasibility = -nonbasicMove[iCol] * workDual[iCol];
++        if (dual_infeasibility > dual_feasibility_tolerance &&
++            dual_infeasibility * dual_infeasibility >
++                best_measure * edge_weight_[iCol]) {
++          variable_in = iCol;
++          best_measure =
++              dual_infeasibility * dual_infeasibility / edge_weight_[iCol];
++        }
++      }
++      // TRICERATOPS begin
++      if (solve_phase == kSolvePhase2) {
++        analysis->simplexTimerStop(ChuzcPrimalP2Clock);
+       }
+     }
++      // TRICERATOPS end
+     analysis->simplexTimerStop(ChuzcPrimalClock);
+   }
+   //  printf("ChooseColumn: Iteration %" HIGHSINT_FORMAT ", choose column %"
+@@ -1077,9 +1360,24 @@
+   // rebuild_reason = kRebuildReasonPossiblySingularBasis is set if
+   // numerical trouble is detected
+   HighsSimplexInfo& info = ekk_instance_.info_;
+-  vector<double>& workDual = info.workDual_;
++  // TRICERATOPS begin
+   const vector<int8_t>& nonbasicMove = ekk_instance_.basis_.nonbasicMove_;
+-  const double updated_theta_dual = workDual[variable_in];
++  double updated_theta_dual;
++  if(this->ekk_instance_.lp_.use_blocks_){
++    if(this->ekk_instance_.lp_.col_block_type_[variable_in] == Custom::VariableType::cNonblock ||
++      this->ekk_instance_.lp_.col_block_type_[variable_in] == Custom::VariableType::cNonblockConstrVar ){
++        updated_theta_dual = ekk_instance_.info_.workDual_[variable_in];
++    } else {
++      HighsInt block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_in];
++      Custom::PWLBlock* block = &this->ekk_instance_.lp_.pwl_blocks_[block_idx];
++      updated_theta_dual = block->get_work_dual_flo(variable_in, this->ekk_instance_.lp_.a_matrix_, this->ekk_instance_.basis_);
++      // Add the column's own cost, as workDual_ would contain it
++      updated_theta_dual += ekk_instance_.info_.workCost_[variable_in];
++    }
++  } else {
++    updated_theta_dual = info.workDual_[variable_in];
++  }
++  // TRICERATOPS end
+   // Determine the move direction - can't use nonbasicMove_[variable_in]
+   // due to free columns
+   move_in = updated_theta_dual > 0 ? -1 : 1;
+@@ -1103,6 +1401,10 @@
+   // this in debugSimplex. Have to be careful (below) if the computed
+   // dual value is no longer a dual infeasibility
+   info.workDual_[variable_in] = computed_theta_dual;
++  // TRICERATOPS begin
++  // updateDual adds this to the y_block dual of a block column
++  block_dual_correction_ = computed_theta_dual - updated_theta_dual;
++  // TRICERATOPS end
+   // Reassign theta_dual to be the computed value
+   theta_dual = info.workDual_[variable_in];
+   // Determine whether theta_dual is too small or has changed sign
+@@ -1131,12 +1433,47 @@
+     // If a significant computed dual has sign error, consider reinverting
+     if (!theta_dual_small && info.update_count > 0)
+       rebuild_reason = kRebuildReasonPossiblySingularBasis;
++    // TRICERATOPS begin
++    if (ekk_instance_.lp_.use_blocks_ &&
++        ekk_instance_.lp_.col_block_type_[variable_in] != Custom::VariableType::cNonblock &&
++        ekk_instance_.lp_.col_block_type_[variable_in] != Custom::VariableType::cNonblockConstrVar) {
++      refreshBlockDuals();
++      // The refreshed y_block can price the column as attractive again
++      rejected_block_cols_.push_back(variable_in);
++    }
++    // TRICERATOPS end
+     hyperChooseColumnClear();
+     return false;
+   }
+   return true;
+ }
+ 
++// TRICERATOPS begin
++void HEkkPrimal::refreshBlockDuals() {
++  // Block pricing ignores workDual_, so a rejected block column would be
++  // chosen again unless y_block is recomputed
++  HighsSimplexInfo& info = ekk_instance_.info_;
++  HVector buffer;
++  buffer.setup(num_row);
++  buffer.clear();
++  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
++    const HighsInt iVar = ekk_instance_.basis_.basicIndex_[iRow];
++    const double value = info.workCost_[iVar] + info.workShift_[iVar];
++    if (value) {
++      buffer.index[buffer.count++] = iRow;
++      buffer.array[iRow] = value;
++    }
++  }
++  if (buffer.count) {
++    ekk_instance_.fullBtran(buffer);
++  } else {
++    for (auto& block : ekk_instance_.lp_.pwl_blocks_)
++      for (HighsInt k = 0; k < 3; k++) block.y_block[k] = 0.0;
++  }
++  ekk_instance_.CustomLazyUpdateNeeded = true;
++}
++
++// TRICERATOPS end
+ void HEkkPrimal::phase1ChooseRow() {
+   const HighsSimplexInfo& info = ekk_instance_.info_;
+   const vector<double>& baseLower = info.baseLower_;
+@@ -1400,7 +1737,6 @@
+   // Record the pivot entry
+   alpha_col = col_aq.array[row_out];
+   variable_out = ekk_instance_.basis_.basicIndex_[row_out];
+-
+   // Compute the tableau row
+   //
+   // BTRAN
+@@ -1411,6 +1747,10 @@
+   // PRICE
+   //
+   const bool quad_precision = false;
++  // TRICERATOPS begin
++  ekk_instance_.lp_.custom_variable_in = variable_in;
++  ekk_instance_.lp_.custom_variable_out = variable_out;
++  // TRICERATOPS end
+   ekk_instance_.tableauRowPrice(quad_precision, row_ep, row_ap);
+ 
+   // Checks row-wise pivot against column-wise pivot for
+@@ -1425,6 +1765,7 @@
+   // Perform update operations that are independent of phase
+   HighsSimplexInfo& info = ekk_instance_.info_;
+   assert(!rebuild_reason);
++  rejected_block_cols_.clear();  // TRICERATOPS
+   bool flipped = row_out < 0;
+   if (flipped) {
+     variable_out = variable_in;
+@@ -1487,7 +1828,7 @@
+   considerInfeasibleValueIn();
+ 
+   // Update the dual values
+-  theta_dual = info.workDual_[variable_in];
++  // TRICERATOPS: 1 line of HiGHS 1.13.1 removed here
+   updateDual();
+ 
+   // Update any non-unit primal edge weights
+@@ -1557,6 +1898,7 @@
+   analysis->simplexTimerStart(ChuzcHyperClock);
+   const vector<int8_t>& nonbasicMove = ekk_instance_.basis_.nonbasicMove_;
+   const vector<int8_t>& nonbasicFlag = ekk_instance_.basis_.nonbasicFlag_;
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   const vector<double>& workDual = ekk_instance_.info_.workDual_;
+   if (report_hyper_chuzc)
+     printf(
+@@ -1655,6 +1997,7 @@
+ void HEkkPrimal::hyperChooseColumnBasicFeasibilityChange() {
+   if (!use_hyper_chuzc) return;
+   analysis->simplexTimerStart(ChuzcHyperBasicFeasibilityChangeClock);
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   const vector<double>& workDual = ekk_instance_.info_.workDual_;
+   const vector<int8_t>& nonbasicMove = ekk_instance_.basis_.nonbasicMove_;
+   HighsInt to_entry;
+@@ -1697,6 +2040,7 @@
+ void HEkkPrimal::hyperChooseColumnDualChange() {
+   if (!use_hyper_chuzc) return;
+   analysis->simplexTimerStart(ChuzcHyperDualClock);
++  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+   const vector<double>& workDual = ekk_instance_.info_.workDual_;
+   const vector<int8_t>& nonbasicMove = ekk_instance_.basis_.nonbasicMove_;
+   HighsInt to_entry;
+@@ -1768,19 +2112,60 @@
+   //  const vector<HighsInt>& nonbasicMove =
+   //  ekk_instance_.basis_.nonbasicMove_;
+   // Update the duals
+-  theta_dual = workDual[variable_in] / alpha_col;
+-  for (HighsInt iEl = 0; iEl < row_ap.count; iEl++) {
+-    HighsInt iCol = row_ap.index[iEl];
+-    workDual[iCol] -= theta_dual * row_ap.array[iCol];
+-  }
+-  for (HighsInt iEl = 0; iEl < row_ep.count; iEl++) {
+-    HighsInt iRow = row_ep.index[iEl];
+-    HighsInt iCol = iRow + num_col;
+-    workDual[iCol] -= theta_dual * row_ep.array[iRow];
+-  }
+-  // Dual for the pivot
+-  workDual[variable_in] = 0;
+-  workDual[variable_out] = -theta_dual;
++  // TRICERATOPS begin
++
++  if (this->ekk_instance_.lp_.use_blocks_){
++    if(this->ekk_instance_.lp_.col_block_type_[variable_in] == Custom::VariableType::cNonblock ||
++        this->ekk_instance_.lp_.col_block_type_[variable_in] == Custom::VariableType::cNonblockConstrVar){
++          theta_dual = workDual[variable_in] / alpha_col;
++    } else {
++      HighsInt block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_in];
++      Custom::PWLBlock* block = &this->ekk_instance_.lp_.pwl_blocks_[block_idx];
++      theta_dual = block->get_work_dual_flo(variable_in, this->ekk_instance_.lp_.a_matrix_, this->ekk_instance_.basis_);
++      // Include the Phase I cost that considerInfeasibleValueIn() may
++      // have just given the entering column; without it y_block no longer
++      // matches c_B and the block prices diverge from the computed duals.
++      theta_dual += ekk_instance_.info_.workCost_[variable_in];
++      // Replace the y_block part by the computed dual, as the standard
++      // branch does via workDual_. Otherwise the error of y_block enters
++      // theta_dual and grows with every update.
++      theta_dual += block_dual_correction_;
++      theta_dual /= alpha_col;
++    }
++    
++    for (HighsInt iCol : this->ekk_instance_.lp_.nonblock_variables_) {
++      workDual[iCol] -= theta_dual * row_ap.array[iCol];
++    }
++    for (HighsInt iCol : this->ekk_instance_.lp_.nonblock_logicals_) {
++      workDual[iCol] -= theta_dual * row_ep.array[iCol - num_col];
++    }
++    ekk_instance_.CustomLazyUpdateNeeded = true;
++
++    // Dual for the pivot
++    workDual[variable_in] = 0;
++    workDual[variable_out] = - theta_dual;
++    for(size_t block_idx = 0; block_idx < ekk_instance_.lp_.pwl_blocks_.size(); block_idx++){
++      Custom::PWLBlock* block = &ekk_instance_.lp_.pwl_blocks_[block_idx];
++      for (HighsInt cnt = 0; cnt < 3; cnt++) {
++        block->y_block[cnt] -= theta_dual * block->y_block_unit[cnt];
++      }
++    }
++  } else {
++  // TRICERATOPS end
++    theta_dual = workDual[variable_in] / alpha_col;
++    for (HighsInt iEl = 0; iEl < row_ap.count; iEl++) {
++      HighsInt iCol = row_ap.index[iEl];
++      workDual[iCol] -= theta_dual * row_ap.array[iCol];
++    }
++    for (HighsInt iEl = 0; iEl < row_ep.count; iEl++) {
++      HighsInt iRow = row_ep.index[iEl];
++      HighsInt iCol = iRow + num_col;
++      workDual[iCol] -= theta_dual * row_ep.array[iRow];
++    }
++    // Dual for the pivot
++    workDual[variable_in] = 0;
++    workDual[variable_out] = - theta_dual;
++  }  // TRICERATOPS
+ 
+   ekk_instance_.invalidateDualInfeasibilityRecord();
+   // After dual update in primal simplex the dual objective value is not known
+@@ -1797,9 +2182,14 @@
+   buffer.clear();
+   buffer.count = 0;
+   // Accumulate costs for checking
+-  info.workCost_.assign(num_tot, 0);
+-  // Zero the dual values
+-  info.workDual_.assign(num_tot, 0);
++  // TRICERATOPS begin
++  // Zero only the entries of the phase 1 costs set since the last
++  // call instead of all num_tot entries
++  enterPhase1Cost();
++  for (const HighsInt iVar : phase1_cost_index_) info.workCost_[iVar] = 0;
++  phase1_cost_index_.clear();
++  // The dual values are zeroed only if they are not all set below
++  // TRICERATOPS end
+   // Determine the base value for cost perturbation
+   const double base =
+       info.primal_simplex_phase1_cost_perturbation_multiplier * 5e-7;
+@@ -1822,10 +2212,20 @@
+   if (buffer.count <= 0) {
+     // Strange, should be a non-trivial RHS
+     assert(buffer.count > 0);
++    // TRICERATOPS begin
++    // Zero the dual values
++    info.workDual_.assign(num_tot, 0);
+     return;
+   }
+-  for (HighsInt iRow = 0; iRow < num_row; iRow++)
+-    info.workCost_[ekk_instance_.basis_.basicIndex_[iRow]] = buffer.array[iRow];
++  // Only the basic variables with a bound violation get a nonzero
++  // cost; all other entries are zero already
++  for (HighsInt iEl = 0; iEl < buffer.count; iEl++) {
++    const HighsInt iRow = buffer.index[iEl];
++    const HighsInt iVar = ekk_instance_.basis_.basicIndex_[iRow];
++    info.workCost_[iVar] = buffer.array[iRow];
++    notePhase1Cost(iVar);
++  }
++    // TRICERATOPS end
+   //
+   // Full BTRAN
+   //
+@@ -1833,15 +2233,79 @@
+   //
+   // Full PRICE
+   //
+-  HVector bufferLong;
+-  bufferLong.setup(num_col);
+-  ekk_instance_.fullPrice(buffer, bufferLong);
+-
+-  for (HighsInt iCol = 0; iCol < num_col; iCol++)
+-    info.workDual_[iCol] = -nonbasicFlag[iCol] * bufferLong.array[iCol];
+-  for (HighsInt iRow = 0, iCol = num_col; iRow < num_row; iRow++, iCol++)
++  // TRICERATOPS begin
++  // Reuse the vector over all columns. fullPrice clears it via
++  // its index list, which both PRICE variants keep complete
++  if (!phase1_dual_row_set_) {
++    phase1_dual_row_.setup(num_col);
++    phase1_dual_row_set_ = true;
++  }
++  ekk_instance_.fullPrice(buffer, phase1_dual_row_);
++
++  for (HighsInt iCol = 0; iCol < num_col; iCol++){
++    info.workDual_[iCol] = -nonbasicFlag[iCol] * phase1_dual_row_.array[iCol];
++  }
++  for (HighsInt iRow = 0, iCol = num_col; iRow < num_row; iRow++, iCol++){
+     info.workDual_[iCol] = -nonbasicFlag[iCol] * buffer.array[iRow];
++  }
++}
++
++// Switch info.workCost_ to the phase 1 cost array. Only the first
++// call per solve (and the first after backtracking) zeroes all num_tot
++// entries; afterwards both switches are a swap of two vectors.
++void HEkkPrimal::enterPhase1Cost() {
++  if (phase1_cost_active_) return;
++  if (!spare_cost_zero_) {
++    spare_cost_.assign(num_tot, 0);
++    spare_cost_zero_ = true;
++  }
++  std::swap(ekk_instance_.info_.workCost_, spare_cost_);
++  phase1_cost_index_.clear();
++  phase1_cost_active_ = true;
++}
++
++// Record an entry of the phase 1 costs that may be nonzero
++void HEkkPrimal::notePhase1Cost(const HighsInt iVar) {
++  assert(phase1_cost_active_);
++  if (phase1_cost_active_) {
++    phase1_cost_index_.push_back(iVar);
++  } else {
++    // A phase 1 cost was written into the phase 2 costs, which must then
++    // be reloaded in full when phase 1 ends
++    work_cost_is_lp_ = false;
++  }
++}
++
++// Restore the phase 2 costs. As HEkk::initialiseCost for the primal
++// simplex, but in O(1) once the phase 2 costs are known to be the LP costs
++void HEkkPrimal::leavePhase1Cost() {
++  HighsSimplexInfo& info = ekk_instance_.info_;
++  if (phase1_cost_active_) {
++    for (const HighsInt iVar : phase1_cost_index_) info.workCost_[iVar] = 0;
++    phase1_cost_index_.clear();
++    std::swap(info.workCost_, spare_cost_);
++    phase1_cost_active_ = false;
++  }
++  if (work_cost_is_lp_) {
++    info.costs_shifted = false;
++    info.costs_perturbed = false;
++    analysis->net_num_single_cost_shift = 0;
++  } else {
++    ekk_instance_.initialiseCost(SimplexAlgorithm::kPrimal, solve_phase);
++    work_cost_is_lp_ = true;
++  }
++}
++
++// Called before info.workCost_ is overwritten from outside. If
++// phase 1 was active, spare_cost_ holds the old phase 2 costs and is no
++// longer zero.
++void HEkkPrimal::resetPhase1Cost() {
++  if (!phase1_cost_active_) return;
++  phase1_cost_active_ = false;
++  phase1_cost_index_.clear();
++  spare_cost_zero_ = false;
+ }
++  // TRICERATOPS end
+ 
+ void HEkkPrimal::phase1UpdatePrimal() {
+   analysis->simplexTimerStart(UpdatePrimalClock);
+@@ -1873,6 +2337,7 @@
+     double cost = bound_violated;
+     if (base) cost *= 1 + base * info.numTotRandomValue_[iRow];
+     info.workCost_[iCol] = cost;
++    if (cost && !was_cost) notePhase1Cost(iCol);  // TRICERATOPS
+     if (was_cost) {
+       if (!cost) info.num_primal_infeasibilities--;
+     } else {
+@@ -1889,6 +2354,46 @@
+   // Don't set baseValue[row_out] yet so that dual update due to
+   // feasibility changes is done correctly
+   ekk_instance_.invalidatePrimalMaxSumInfeasibilityRecord();
++  // TRICERATOPS begin
++  if (this->ekk_instance_.lp_.use_blocks_) {
++    // Update the basic columns recorded by the blocks
++    Custom::VariableType in_bt = this->ekk_instance_.lp_.col_block_type_[variable_in];
++    Custom::VariableType out_bt;
++    if (variable_out >= this->ekk_instance_.lp_.num_col_) {
++      out_bt = Custom::VariableType::cNonblock;
++    }
++    else {
++      out_bt = this->ekk_instance_.lp_.col_block_type_[variable_out];
++    }
++    Custom::PWLBlock* out_block;
++    Custom::PWLBlock* in_block;
++    HighsInt out_block_idx = -1;
++    HighsInt in_block_idx = -1;
++    if (out_bt == Custom::VariableType::cExtreme) {
++      out_block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_out];
++      out_block = &(this->ekk_instance_.lp_.pwl_blocks_[out_block_idx]);
++    }
++    if (in_bt == Custom::VariableType::cExtreme) {
++      in_block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_in];
++      in_block = &(this->ekk_instance_.lp_.pwl_blocks_[in_block_idx]);
++    }
++    if (out_bt == Custom::VariableType::cExtreme && in_bt != Custom::VariableType::cExtreme) {
++      out_block->remove_basis_index(variable_out);
++    }
++    else if (in_bt == Custom::VariableType::cExtreme && out_bt != Custom::VariableType::cExtreme ) {
++      in_block->add_basis_index(variable_in);
++    }
++    else if ( in_bt == Custom::VariableType::cExtreme  && out_bt == Custom::VariableType::cExtreme ) {
++      if (in_block_idx != out_block_idx || in_block->status != Custom::BlockStatus::cOneBlock){
++        out_block->remove_basis_index(variable_out);
++        in_block->add_basis_index(variable_in);
++      } else {
++        in_block->add_basis_index(variable_in);
++        out_block->remove_basis_index(variable_out);
++      }
++    }
++  }
++  // TRICERATOPS end
+   analysis->simplexTimerStop(UpdatePrimalClock);
+ }
+ 
+@@ -1913,6 +2418,7 @@
+     double cost = bound_violated;
+     if (base) cost *= 1 + base * info.numTotRandomValue_[row_out];
+     info.workCost_[variable_in] = cost;
++    notePhase1Cost(variable_in);  // TRICERATOPS
+     info.workDual_[variable_in] += cost;
+   } else if (primal_correction_strategy ==
+              kSimplexPrimalCorrectionStrategyNone) {
+@@ -1960,6 +2466,7 @@
+   }
+   analysis->simplexTimerStart(UpdatePrimalClock);
+   HighsSimplexInfo& info = ekk_instance_.info_;
++
+   bool primal_infeasible = false;
+   double max_local_primal_infeasibility = 0;
+   double max_ignored_violation = 0;
+@@ -1968,11 +2475,12 @@
+   // identification of infeasibilities (and return to Phase 1) or
+   // shifting of bounds to accommodate them.
+   //
+-  // primal_correction_strategy is defined (const) as
+-  // kSimplexPrimalCorrectionStrategyAlways
++  // TRICERATOPS begin
++  // primal_correction_strategy is simplex_primal_correction_strategy.
++  // The default remains kSimplexPrimalCorrectionStrategyAlways.
+   const bool ignore_bounds =
+       primal_correction_strategy == kSimplexPrimalCorrectionStrategyInRebuild;
+-  assert(primal_correction_strategy == kSimplexPrimalCorrectionStrategyAlways);
++  // TRICERATOPS end
+   HighsInt to_entry;
+   const bool use_col_indices = ekk_instance_.simplex_nla_.sparseLoopStyle(
+       col_aq.count, num_row, to_entry);
+@@ -1993,8 +2501,7 @@
+     if (!bound_violated) continue;
+     // A bound is violated
+     if (primal_correction_strategy == kSimplexPrimalCorrectionStrategyNone) {
+-      // Not used
+-      assert(111 == 222);
++      // TRICERATOPS: 2 lines of HiGHS 1.13.1 removed here
+       // @primal_infeasibility calculation
+       double primal_infeasibility;
+       if (bound_violated < 0) {
+@@ -2055,9 +2562,45 @@
+     printf("phase2UpdatePrimal: max_ignored_violation = %g\n",
+            max_ignored_violation);
+   }
+-  info.updated_primal_objective_value +=
++  // TRICERATOPS begin
++  if (ekk_instance_.lp_.use_blocks_) {
++    double wd_vi;
++    if(this->ekk_instance_.lp_.col_block_type_[variable_in] == Custom::VariableType::cNonblock ||
++      this->ekk_instance_.lp_.col_block_type_[variable_in] == Custom::VariableType::cNonblockConstrVar ){
++        wd_vi = ekk_instance_.info_.workDual_[variable_in];
++    } else {
++      HighsInt block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_in];
++      Custom::PWLBlock* block = &this->ekk_instance_.lp_.pwl_blocks_[block_idx];
++      wd_vi = block->get_work_dual_flo(variable_in, this->ekk_instance_.lp_.a_matrix_, this->ekk_instance_.basis_);
++    }
++    info.updated_primal_objective_value +=
++      wd_vi * theta_primal;
++  } else {
++    info.updated_primal_objective_value +=
+       info.workDual_[variable_in] * theta_primal;
+-
++  }
++  if (this->ekk_instance_.lp_.use_blocks_) {
++    // Update the basic columns recorded by the blocks
++    Custom::VariableType in_bt = this->ekk_instance_.lp_.col_block_type_[variable_in];
++    Custom::VariableType out_bt;
++    if (variable_out >= this->ekk_instance_.lp_.num_col_) {
++      out_bt = Custom::VariableType::cNonblock;
++    }
++    else {
++      out_bt = this->ekk_instance_.lp_.col_block_type_[variable_out];
++    }
++    if (in_bt == Custom::VariableType::cExtreme) {
++      HighsInt in_block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_in];
++      Custom::PWLBlock* in_block = &(this->ekk_instance_.lp_.pwl_blocks_[in_block_idx]);
++      in_block->add_basis_index(variable_in);
++    }
++    if (out_bt == Custom::VariableType::cExtreme) {
++      HighsInt out_block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_out];
++      Custom::PWLBlock* out_block = &(this->ekk_instance_.lp_.pwl_blocks_[out_block_idx]);
++      out_block->remove_basis_index(variable_out);
++    }
++  }
++  // TRICERATOPS end
+   analysis->simplexTimerStop(UpdatePrimalClock);
+ }
+ 
+@@ -2160,21 +2703,41 @@
+   basicFeasibilityChangeBtran();
+   basicFeasibilityChangePrice();
+   HighsInt to_entry;
+-  const bool use_row_indices = ekk_instance_.simplex_nla_.sparseLoopStyle(
++  // TRICERATOPS begin
++  if (this->ekk_instance_.lp_.use_blocks_) {
++    for (HighsInt iCol : this->ekk_instance_.lp_.nonblock_variables_) {
++      info.workDual_[iCol] -= row_basic_feasibility_change.array[iCol];
++    }
++  } else {
++  // TRICERATOPS end
++    const bool use_row_indices = ekk_instance_.simplex_nla_.sparseLoopStyle(
+       row_basic_feasibility_change.count, num_col, to_entry);
+-  for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
+-    const HighsInt iCol =
+-        use_row_indices ? row_basic_feasibility_change.index[iEntry] : iEntry;
+-    info.workDual_[iCol] -= row_basic_feasibility_change.array[iCol];
+-  }
++    for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
++      const HighsInt iCol =
++          use_row_indices ? row_basic_feasibility_change.index[iEntry] : iEntry;
++      info.workDual_[iCol] -= row_basic_feasibility_change.array[iCol];
++    }
++  }  // TRICERATOPS
+   const bool use_col_indices = ekk_instance_.simplex_nla_.sparseLoopStyle(
+-      col_basic_feasibility_change.count, num_row, to_entry);
++    col_basic_feasibility_change.count, num_row, to_entry);
+   for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
+     const HighsInt iRow =
+         use_col_indices ? col_basic_feasibility_change.index[iEntry] : iEntry;
+     HighsInt iCol = num_col + iRow;
+     info.workDual_[iCol] -= col_basic_feasibility_change.array[iRow];
+   }
++  // TRICERATOPS begin
++  if (ekk_instance_.lp_.use_blocks_){
++    ekk_instance_.CustomLazyUpdateNeeded = true;
++    for(size_t block_idx = 0; block_idx < ekk_instance_.lp_.pwl_blocks_.size(); block_idx++){
++      Custom::PWLBlock* block = &ekk_instance_.lp_.pwl_blocks_[block_idx];
++      for (HighsInt cnt = 0; cnt < 3; cnt++) {
++        block->y_block[cnt] -= block->y_block_feas[cnt];
++        block->y_block_feas[cnt] = 0.0;
++      }
++    }
++  }
++  // TRICERATOPS end
+   ekk_instance_.invalidateDualInfeasibilityRecord();
+   analysis->simplexTimerStop(UpdateDualBasicFeasibilityChangeClock);
+ }
+@@ -2203,6 +2766,17 @@
+   ekk_instance_.updateOperationResultDensity(
+       local_col_basic_feasibility_change_density,
+       ekk_instance_.info_.col_basic_feasibility_change_density);
++  // TRICERATOPS begin
++  if (ekk_instance_.lp_.use_blocks_){
++    for(size_t block_idx = 0; block_idx < ekk_instance_.lp_.pwl_blocks_.size(); block_idx++){
++      Custom::PWLBlock* block = &ekk_instance_.lp_.pwl_blocks_[block_idx];
++      HighsInt cnt = 0;
++      for (HighsInt cons_idx = block->cons_indices[0]; cons_idx <= block->cons_indices[2]; cons_idx++) {
++        block->y_block_feas[cnt++] = col_basic_feasibility_change.array[cons_idx];
++      }
++    }
++  }
++  // TRICERATOPS end
+   analysis->simplexTimerStop(BtranBasicFeasibilityChangeClock);
+ }
+ 
+@@ -2238,9 +2812,18 @@
+   const bool quad_precision = false;
+   if (use_col_price) {
+     // Perform column-wise PRICE
+-    ekk_instance_.lp_.a_matrix_.priceByColumn(quad_precision,
++    // TRICERATOPS begin
++    // Perform column-wise PRICE
++    if (ekk_instance_.lp_.use_blocks_ && this->ekk_instance_.exit_algorithm_ == SimplexAlgorithm::kPrimal){
++      ekk_instance_.analysis_.simplexTimerStart(CustomPriceClock);
++      ekk_instance_.lp_.priceByColumnWithLp(quad_precision, row_basic_feasibility_change, col_basic_feasibility_change, this->ekk_instance_.info_);
++      ekk_instance_.analysis_.simplexTimerStop(CustomPriceClock);
++    } else {
++    // TRICERATOPS end
++      ekk_instance_.lp_.a_matrix_.priceByColumn(quad_precision,
+                                               row_basic_feasibility_change,
+                                               col_basic_feasibility_change);
++    }  // TRICERATOPS
+   } else if (use_row_price_w_switch) {
+     // Perform hyper-sparse row-wise PRICE, but switch if the density of
+     // row_basic_feasibility_change becomes extreme
+@@ -2262,9 +2845,20 @@
+     // variables, nonbasicFlag[*]=0
+     const std::vector<int8_t>& nonbasicFlag =
+         ekk_instance_.basis_.nonbasicFlag_;
+-    for (HighsInt iCol = 0; iCol < num_col; iCol++)
++    // TRICERATOPS begin
++    if (this->ekk_instance_.lp_.use_blocks_ && this->ekk_instance_.exit_algorithm_ == SimplexAlgorithm::kPrimal) {
++      for (HighsInt iCol : this->ekk_instance_.lp_.nonblock_variables_) {
++        row_basic_feasibility_change.array[iCol] *= nonbasicFlag[iCol];
++      }
++    } else {
++    // TRICERATOPS end
++      for (HighsInt iCol = 0; iCol < num_col; iCol++)
+       row_basic_feasibility_change.array[iCol] *= nonbasicFlag[iCol];
++    }
++  // TRICERATOPS begin
++        
+   }
++  // TRICERATOPS end
+   // Update the record of average row_basic_feasibility_change density
+   const double local_row_basic_feasibility_change_density =
+       (double)row_basic_feasibility_change.count / num_col;
+@@ -2291,6 +2885,7 @@
+ }
+ 
+ void HEkkPrimal::updateDevex() {
++  ekk_instance_.lazyUpdateAlphaRow(row_ap);  // TRICERATOPS
+   analysis->simplexTimerStart(DevexUpdateWeightClock);
+   // Compute the pivot weight from the reference set
+   double dPivotWeight = 0.0;
+@@ -2402,6 +2997,11 @@
+   //
+   // Note that hat{a}_pj - lambda_j*hat{a}_pq is zero, but the updated
+   // tableau entry is lambda_j, so have to add lambda_j*lambda_j
++  // TRICERATOPS begin
++  ekk_instance_.lazyUpdateAlphaRow(row_ap);
++  
++  analysis->simplexTimerStart(CustomSteepestEdgeClock);
++  // TRICERATOPS end
+   HighsSparseMatrix& a_matrix = ekk_instance_.lp_.a_matrix_;
+   col_steepest_edge.copy(&col_aq);
+   updateBtranPSE(col_steepest_edge);
+@@ -2469,6 +3069,10 @@
+   edge_weight_[variable_out] =
+       (1 + col_aq_squared_2norm) / (alpha_col * alpha_col);
+   edge_weight_[variable_in] = 0;
++  // TRICERATOPS begin
++  
++  analysis->simplexTimerStop(CustomSteepestEdgeClock);
++  // TRICERATOPS end
+ }
+ 
+ void HEkkPrimal::updateDualSteepestEdgeWeights() {
+@@ -2546,7 +3150,20 @@
+   double abs_alpha_from_col = fabs(alpha_col);
+   std::string alpha_row_source;
+   if (variable_in < num_col) {
+-    alpha_row = row_ap.array[variable_in];
++    // TRICERATOPS begin
++    if (ekk_instance_.lp_.use_blocks_) {
++      if(this->ekk_instance_.lp_.col_block_type_[variable_in] == Custom::VariableType::cNonblock ||
++        this->ekk_instance_.lp_.col_block_type_[variable_in] == Custom::VariableType::cNonblockConstrVar ){
++          alpha_row = row_ap.array[variable_in];
++      } else {
++        HighsInt block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_in];
++        Custom::PWLBlock* block = &this->ekk_instance_.lp_.pwl_blocks_[block_idx];
++        alpha_row = block->get_alpha_row_flo(variable_in, this->ekk_instance_.lp_.a_matrix_);
++      }
++    } else {
++      alpha_row = row_ap.array[variable_in];
++    }
++    // TRICERATOPS end
+     alpha_row_source = "Col";
+   } else {
+     alpha_row = row_ep.array[variable_in - num_col];
+@@ -2570,7 +3187,7 @@
+   // Reinvert if the relative difference is large enough, and updates have been
+   // performed
+   //
+-  if (numericalTrouble > 1e-7 && info.update_count > 0)
++  if (numericalTrouble > numerical_trouble_tolerance && info.update_count > 0)  // TRICERATOPS
+     rebuild_reason = kRebuildReasonPossiblySingularBasis;
+ }
+ 
+@@ -2672,6 +3289,7 @@
+              ", %2" HIGHSINT_FORMAT ") [%9.4g, %9.4g, %9.4g]",
+              check_column, flag, move, lower, value, upper);
+       if (flag == kNonbasicFlagTrue) {
++        ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
+         double dual = info.workDual_[check_column];
+         double weight = edge_weight_[check_column];
+         double infeasibility = -move * dual;
+--- a/highs/simplex/HEkkPrimal.h
++++ b/highs/simplex/HEkkPrimal.h
+@@ -12,6 +12,7 @@
+ #define SIMPLEX_HEKKPRIMAL_H_
+ 
+ #include <utility>
++#include <fstream>  // TRICERATOPS
+ 
+ #include "simplex/HEkk.h"
+ #include "util/HSet.h"
+@@ -45,11 +46,21 @@
+   void solvePhase2();
+   void cleanup();
+   void rebuild();
++  // TRICERATOPS begin
++  // Anti-stalling (option simplex_primal_stall_iterations)
++  bool phase2Stalled();
++  void perturbAfterStall();
++  // rebuild() and iterate() with their wall-clock time added to
++  // the split of the primal simplex time in HEkk
++  void timedRebuild();
++  void timedIterate();
++  // TRICERATOPS end
+ 
+   void iterate();
+   void chuzc();
+   void chooseColumn(const bool hyper_sparse = false);
+   bool useVariableIn();
++  void refreshBlockDuals();  // TRICERATOPS
+   void phase1ChooseRow();
+   void chooseRow();
+ 
+@@ -69,6 +80,12 @@
+   void hyperChooseColumnDualChange();
+ 
+   void phase1ComputeDual();
++  // TRICERATOPS begin
++  void enterPhase1Cost();
++  void notePhase1Cost(const HighsInt iVar);
++  void leavePhase1Cost();
++  void resetPhase1Cost();
++  // TRICERATOPS end
+   void phase1UpdatePrimal();
+   void basicFeasibilityChangeBtran();
+   void basicFeasibilityChangePrice();
+@@ -173,15 +190,46 @@
+   HVector col_basic_feasibility_change;
+   HVector row_basic_feasibility_change;
+   HVector col_steepest_edge;
++  // TRICERATOPS begin
++  // Reduced costs in phase1ComputeDual, set up once per solve
++  HVector phase1_dual_row_;
++  bool phase1_dual_row_set_ = false;
++  // phase 1 costs without a pass over all variables per rebuild.
++  // While phase1_cost_active_, info.workCost_ holds the phase 1 costs,
++  // nonzero at most at the entries in phase1_cost_index_, and
++  // spare_cost_ holds the phase 2 costs. Otherwise info.workCost_ holds
++  // the phase 2 costs and spare_cost_ is all zero if spare_cost_zero_.
++  // Entering or leaving phase 1 swaps the two vectors. work_cost_is_lp_:
++  // the phase 2 costs are those set by HEkk::initialiseCost and
++  // info.workShift_ is zero, so leaving phase 1 need not reload them.
++  vector<double> spare_cost_;
++  vector<HighsInt> phase1_cost_index_;
++  bool phase1_cost_active_ = false;
++  bool spare_cost_zero_ = false;
++  bool work_cost_is_lp_ = false;
++  // TRICERATOPS end
+   HighsRandom random_;  // Just for checking PSE weights
+ 
+   double max_max_local_primal_infeasibility_;
+   double max_max_ignored_violation_;
+   double max_max_primal_correction_;
+   HighsInt last_header_iteration_count_;
++  // TRICERATOPS begin
++  // Block columns rejected by useVariableIn since the last basis change or
++  // rebuild. Block pricing skips them, as workDual_ does for other columns.
++  std::vector<HighsInt> rejected_block_cols_;
++  // Computed minus y_block dual of the entering block column, set in
++  // useVariableIn and added to theta_dual in updateDual
++  double block_dual_correction_ = 0;
++  // Phase-2 objective value and iteration at the last change of the
++  // objective, and whether the perturbation was switched on after a stall
++  double stall_objective_ = 0;
++  HighsInt stall_start_iteration_ = -1;
++  bool stall_perturbation_done_ = false;
+ 
+-  const HighsInt primal_correction_strategy =
++  HighsInt primal_correction_strategy =
+       kSimplexPrimalCorrectionStrategyAlways;
++  // TRICERATOPS end
+   double debug_max_relative_primal_steepest_edge_weight_error = 0;
+ 
+   const HighsInt check_iter = 9999999;
+--- a/highs/simplex/HSimplexNla.cpp
++++ b/highs/simplex/HSimplexNla.cpp
+@@ -428,8 +428,7 @@
+   } else {
+     scale_status = "non-NULL";
+   }
+-  //  if (options_->highs_debug_level < kHighsDebugLevelCheap) return
+-  //  HighsDebugStatus::kOk;
++  if (options_->highs_debug_level < kHighsDebugLevelCheap) return HighsDebugStatus::kOk;  // TRICERATOPS
+   HighsLp check_lp = *lp_;
+   bool error0_found = false;
+   bool error1_found = false;
+--- a/highs/simplex/HSimplexReport.cpp
++++ b/highs/simplex/HSimplexReport.cpp
+@@ -71,7 +71,7 @@
+     iteration_report << "PrSwap " << delta_primal_bound_swap << "; ";
+   }
+ 
+-  highsLogDev(log_options, HighsLogType::kInfo,
+-              "Simplex iterations: %sTotal %" HIGHSINT_FORMAT "\n",
++  highsLogUser(log_options, HighsLogType::kInfo,  // TRICERATOPS
++               "Simplex iterations: %sTotal %" HIGHSINT_FORMAT "\n",
+               iteration_report.str().c_str(), delta_iteration_count);
+ }
+--- a/highs/simplex/SimplexTimer.h
++++ b/highs/simplex/SimplexTimer.h
+@@ -63,6 +63,20 @@
+   Chuzr1Clock,                 //!< CHUZR - Primal stage 1
+   Chuzr2Clock,                 //!< CHUZR - Primal stage 2
+   ChuzcPrimalClock,            //!< CHUZC - Primal
++  // TRICERATOPS begin
++  ChuzcPrimalP2Clock,
++  LazyUpdateWorkDualClock,
++  CustomSteepestEdgeClock,
++  PriceDualClock,
++  CustomExperimentalClock1,
++  CustomDebugCheckDataClock,
++  CustomExperimentalClock2,
++  CustomExperimentalClock3,
++  CustomExperimentalClock4,
++  CustomExperimentalClock5,
++  CustomNLASetupClock,
++  CustomSetBasisClock,
++  // TRICERATOPS end
+   ChuzcHyperInitialiselClock,  //!< CHUZC - Hyper-sparse initialisation
+   ChuzcHyperBasicFeasibilityChangeClock,  //!< CHUZC - Hyper-sparse after phase
+                                           //!< 1 basic feasibility changes
+@@ -88,6 +102,7 @@
+   BtranBasicFeasibilityChangeClock,       //!< BTRAN - primal simplex phase 1
+   BtranFullClock,                         //!< BTRAN - full RHS
+   PriceClock,                             //!< PRICE - row p of tableau
++  CustomPriceClock,  // TRICERATOPS
+   PriceBasicFeasibilityChangeClock,       //!< PRICE - primal simplex phase 1
+   PriceFullClock,                         //!< PRICE - full
+   FtranClock,                             //!< FTRAN - pivotal column
+@@ -168,6 +183,21 @@
+     clock[Chuzr1Clock] = timer_pointer->clock_def("CHUZR1");
+     clock[Chuzr2Clock] = timer_pointer->clock_def("CHUZR2");
+     clock[ChuzcPrimalClock] = timer_pointer->clock_def("CHUZC_PRIMAL");
++    // TRICERATOPS begin
++    clock[ChuzcPrimalP2Clock] = timer_pointer->clock_def("CUSTOM_CHUZC_P2");
++    clock[CustomExperimentalClock1] = timer_pointer->clock_def("CUSTOM_INITIALIZE_FOR_SOLVE_2");
++    clock[CustomDebugCheckDataClock] = timer_pointer->clock_def("CUSTOM_DEBUG_CHECK_DATA");
++    clock[CustomExperimentalClock2] = timer_pointer->clock_def("CUSTOM_ALLOC_HEKK_PRIMAL");
++    clock[CustomExperimentalClock3] = timer_pointer->clock_def("CUSTOM_EXP3");
++    clock[CustomExperimentalClock4] = timer_pointer->clock_def("CUSTOM_EXP4");
++    clock[CustomExperimentalClock5] = timer_pointer->clock_def("CUSTOM_EXP5");
++    
++    clock[CustomNLASetupClock] = timer_pointer->clock_def("NLA_SETUP");
++    clock[CustomSetBasisClock] = timer_pointer->clock_def("SET_BASIS");
++    clock[CustomSteepestEdgeClock] = timer_pointer->clock_def("CUSTOM_PSE");
++    clock[LazyUpdateWorkDualClock] = timer_pointer->clock_def("LAZY_UPDATE_WORK_DUAL_CLOCK");
++    clock[PriceDualClock] = timer_pointer->clock_def("CUSTOM_PRICE_DUAL_CLOCK");
++    // TRICERATOPS end
+     clock[ChuzcHyperInitialiselClock] =
+         timer_pointer->clock_def("CHUZC_HYPER_IZ");
+     clock[ChuzcHyperBasicFeasibilityChangeClock] =
+@@ -193,6 +223,7 @@
+         timer_pointer->clock_def("BTRAN_FEAS");
+     clock[BtranFullClock] = timer_pointer->clock_def("BTRAN_FULL");
+     clock[PriceClock] = timer_pointer->clock_def("PRICE");
++    clock[CustomPriceClock] = timer_pointer->clock_def("CUSTOMPRICE");  // TRICERATOPS
+     clock[PriceBasicFeasibilityChangeClock] =
+         timer_pointer->clock_def("PRICE_FEAS");
+     clock[PriceFullClock] = timer_pointer->clock_def("PRICE_FULL");
+@@ -308,6 +339,20 @@
+         ReportRebuildClock,
+         PermWtClock,
+         ChuzcPrimalClock,
++        // TRICERATOPS begin
++        ChuzcPrimalP2Clock,
++        CustomExperimentalClock1,
++        CustomDebugCheckDataClock,
++        CustomExperimentalClock2,
++        CustomExperimentalClock3,
++        CustomExperimentalClock4,
++        CustomExperimentalClock5,
++        CustomSetBasisClock,
++        CustomNLASetupClock,
++        CustomSteepestEdgeClock,
++        LazyUpdateWorkDualClock,
++        PriceDualClock,
++        // TRICERATOPS end
+         ChuzcHyperInitialiselClock,
+         ChuzcHyperBasicFeasibilityChangeClock,
+         ChuzcHyperDualClock,
+@@ -324,6 +369,7 @@
+         Chuzr2Clock,
+         BtranClock,
+         PriceClock,
++        CustomPriceClock,  // TRICERATOPS
+         BtranBasicFeasibilityChangeClock,
+         PriceBasicFeasibilityChangeClock,
+         UpdateDualBasicFeasibilityChangeClock,
+@@ -378,9 +424,24 @@
+         BtranBasicFeasibilityChangeClock,
+         BtranFullClock,
+         PriceClock,
++        CustomPriceClock,  // TRICERATOPS
+         PriceBasicFeasibilityChangeClock,
+         PriceFullClock,
+         ChuzcPrimalClock,
++        // TRICERATOPS begin
++        ChuzcPrimalP2Clock,
++        CustomExperimentalClock1,
++        CustomExperimentalClock2,
++        CustomExperimentalClock3,
++        CustomExperimentalClock4,
++        CustomExperimentalClock5,
++        CustomDebugCheckDataClock,
++        CustomSetBasisClock,
++        CustomNLASetupClock,
++        CustomSteepestEdgeClock,
++        LazyUpdateWorkDualClock,
++        PriceDualClock,
++        // TRICERATOPS end
+         ChuzcHyperInitialiselClock,
+         ChuzcHyperClock,
+         Chuzc0Clock,
+--- a/highs/util/HFactor.cpp
++++ b/highs/util/HFactor.cpp
+@@ -10,6 +10,7 @@
+  */
+ #include "util/HFactor.h"
+ 
++#include <ctime>  // TRICERATOPS
+ #include <cassert>
+ #include <iostream>
+ 
+@@ -21,6 +22,7 @@
+ #include "util/HVectorBase.h"
+ #include "util/HighsTimer.h"
+ 
++
+ // std::vector, std::max and std::min used in HFactor.h for local
+ // in-line functions, so HFactor.h has #include <algorithm>
+ using std::fabs;
+@@ -239,13 +241,14 @@
+ 
+   use_original_HFactor_logic = use_original_HFactor_logic_;
+   update_method = update_method_;
+-
++  
+   // Allocate for working buffer
+   iwork.reserve(num_row * 2);
+   dwork.assign(num_row, 0);
+ 
+   // Find Basis matrix limit size
+   basis_matrix_limit_size = 0;
++  
+ 
+   iwork.assign(num_row + 1, 0);
+   for (HighsInt i = 0; i < num_col; i++) iwork[a_start[i + 1] - a_start[i]]++;
+@@ -259,10 +262,12 @@
+   b_start.resize(b_max_dim + 1, 0);
+   b_index.resize(basis_matrix_limit_size);
+   b_value.resize(basis_matrix_limit_size);
++  
+ 
+   // Allocate space for pivot records
+   const HighsInt permute_max_dim = max(num_row, num_basic);
+   permute.resize(permute_max_dim);
++  
+ 
+   // Allocate space for Markowitz matrices
+   const HighsInt mc_dim = num_basic;
+@@ -274,16 +279,19 @@
+   mc_min_pivot.resize(mc_dim);
+   mc_index.resize(basis_matrix_limit_size * kMCExtraEntriesMultiplier);
+   mc_value.resize(basis_matrix_limit_size * kMCExtraEntriesMultiplier);
++  
+ 
+   mr_start.resize(num_row);
+   mr_count.resize(num_row);
+   mr_space.resize(num_row);
+   mr_count_before.resize(num_row);
+   mr_index.resize(basis_matrix_limit_size * kMRExtraEntriesMultiplier);
++  
+ 
+   mwz_column_mark.assign(num_row, 0);
+   mwz_column_index.resize(num_row);
+   mwz_column_array.assign(num_row, 0);
++  
+ 
+   // Allocate space for count-link-list
+   const HighsInt col_link_max_count = num_row;
+@@ -291,6 +299,7 @@
+   col_link_first.assign(col_link_max_count + 1, -1);
+   col_link_next.resize(col_link_dim);
+   col_link_last.resize(col_link_dim);
++  
+ 
+   const HighsInt row_link_max_count = num_basic;
+   const HighsInt row_link_dim = num_row;
+@@ -299,6 +308,7 @@
+   row_link_first.assign(row_link_max_count + 1, -1);
+   row_link_next.resize(row_link_dim);
+   row_link_last.resize(row_link_dim);
++  
+ 
+   // Allocate space for L factor
+   l_pivot_lookup.resize(num_row);
+@@ -306,26 +316,31 @@
+   l_start.reserve(num_row + 1);
+   l_index.reserve(basis_matrix_limit_size * kLFactorExtraEntriesMultiplier);
+   l_value.reserve(basis_matrix_limit_size * kLFactorExtraEntriesMultiplier);
++  
+ 
+   lr_start.reserve(num_row + 1);
+   lr_index.reserve(basis_matrix_limit_size * kLFactorExtraEntriesMultiplier);
+   lr_value.reserve(basis_matrix_limit_size * kLFactorExtraEntriesMultiplier);
++  
+ 
+   // Allocate space for U factor
+   u_pivot_lookup.resize(num_row);
+   u_pivot_index.reserve(num_row + kUFactorExtraVectors);
+   u_pivot_value.reserve(num_row + kUFactorExtraVectors);
++  
+ 
+   u_start.reserve(num_row + kUFactorExtraVectors + 1);
+   u_last_p.reserve(num_row + kUFactorExtraVectors);
+   u_index.reserve(basis_matrix_limit_size * kUFactorExtraEntriesMultiplier);
+   u_value.reserve(basis_matrix_limit_size * kUFactorExtraEntriesMultiplier);
++  
+ 
+   ur_start.reserve(num_row + kUFactorExtraVectors + 1);
+   ur_lastp.reserve(num_row + kUFactorExtraVectors);
+   ur_space.reserve(num_row + kUFactorExtraVectors);
+   ur_index.reserve(basis_matrix_limit_size * kUFactorExtraEntriesMultiplier);
+   ur_value.reserve(basis_matrix_limit_size * kUFactorExtraEntriesMultiplier);
++  
+ 
+   // Allocate spaces for Update buffer
+   pf_pivot_value.reserve(kPFFPivotEntries);
+@@ -333,11 +348,13 @@
+   pf_start.reserve(kPFVectors + 1);
+   pf_index.reserve(basis_matrix_limit_size * kPFEntriesMultiplier);
+   pf_value.reserve(basis_matrix_limit_size * kPFEntriesMultiplier);
++  
+ 
+   // Set up the local HVector for use when RHS is
+   // std::vector<double>.
+   rhs_.setup(num_row);
+   rhs_.count = -1;
++  
+ }
+ 
+ void HFactor::setupMatrix(const HighsInt* a_start_, const HighsInt* a_index_,

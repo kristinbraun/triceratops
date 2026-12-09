@@ -1,0 +1,32 @@
+# Build TRICERATOPS and check example runs against the computational study.
+# Template in the authors' repository: submission/github/ci.yml, copied to
+# .github/workflows/ci.yml by submission/make_submission.sh.
+name: build and check examples
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  examples:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build TRICERATOPS
+        run: |
+          cmake -S triceratops -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build --parallel 4 --target highs highs-bin
+
+      - name: Solve examples with TRI and lambda-MIP
+        run: |
+          cd examples
+          for inst in st_rv3 ex9_2_3 nvs11 tln5 syn10m04m; do
+            for bp in 10 100 1000; do
+              ./run_example.sh ../build/bin/highs "$inst" "$bp"
+            done
+          done
+
+      - name: Compare with the study
+        run: python3 examples/check_examples.py examples/runs study/hpc_solve/results_hr_tri_lambda.csv
