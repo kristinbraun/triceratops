@@ -22,6 +22,10 @@
 #include "presolve/ICrash.h"
 #include "presolve/PresolveComponent.h"
 
+// TRICERATOPS begin
+#include "custom/CReadBreakpoints.h"
+
+// TRICERATOPS end
 /**
  * @brief Return the version
  */
@@ -239,6 +243,15 @@ class Highs {
   HighsStatus readSolution(const std::string& filename,
                            const HighsInt style = kSolutionStyleRaw);
 
+  // TRICERATOPS begin
+
+  /**
+   * Custom
+   * @brief Read a HiGHS breakpoint file in a given style
+   */
+  HighsStatus readBreakpoints(const std::string& filename);
+
+  // TRICERATOPS end
   /**
    * @brief Assess the validity, integrality and feasibility of the
    * current primal solution. Of value after calling
@@ -1565,6 +1578,11 @@ class Highs {
   // Highs::optimizeModel() and, assuming that this is always done, it checks
   // whether Highs::optimizeModel() is called recursively.
   bool called_return_from_optimize_model = true;
+  // TRICERATOPS begin
+  // Set when a breakpoint file was read; the next optimizeModel
+  // computes the chains of the blocks inside the run clock
+  bool block_hulls_pending_ = false;
+  // TRICERATOPS end
   HighsInt debug_optimize_call_num_ = 0;
 
   bool written_log_header_ = false;

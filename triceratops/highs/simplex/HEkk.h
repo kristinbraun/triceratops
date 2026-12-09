@@ -18,6 +18,10 @@
 #include "util/HighsHash.h"
 #include "util/HighsRandom.h"
 
+// TRICERATOPS begin
+#include <map>
+
+// TRICERATOPS end
 class HighsLpSolverObject;
 
 class HEkk {
@@ -124,7 +128,7 @@ class HEkk {
                          HVector& residual, double& residual_norm);
 
   HighsSolution getSolution();
-  HighsBasis getHighsBasis(HighsLp& use_lp) const;
+  HighsBasis getHighsBasis(HighsLp& use_lp);  // TRICERATOPS
 
   const SimplexBasis& getSimplexBasis() { return basis_; }
   double computeBasisCondition(const HighsLp& lp, const bool exact = false,
@@ -142,7 +146,40 @@ class HEkk {
   std::string simplexStrategyToString(const HighsInt simplex_strategy) const;
 
   void zeroBasicDuals();
+  
+  // TRICERATOPS begin
+  void lazyUpdateWorkDual();
+  bool CustomLazyUpdateNeeded = false;
+  bool suspendBlocks();
+  void resumeBlocks();
+  // Rebuild the basic columns of every block from basis_
+  void syncBlockBasis();
+  bool primal_taboo_exit_with_blocks_ = false;
+  void lazyUpdateAlphaRow(HVector&);
+  bool CustomLazyAlphaUpdateNeeded = false;
+  HVector dual_row;
+  bool dual_row_set = false;
+  // Wall-clock time of the primal simplex in iterate(), rebuild()
+  // and the dual clean-up, summed over the run. The rest of the run time is
+  // setup and teardown.
+  double primal_iterate_time_ = 0;
+  double primal_rebuild_time_ = 0;
+  double primal_cleanup_time_ = 0;
+  // Entries of info_.workShift_ and scattered_dual_edge_weight_
+  // written since the last putBacktrackingBasis, which then copies only
+  // these instead of both vectors. After a bulk change it copies the whole
+  // vector.
+  void noteWorkShiftChange(const HighsInt iVar);
+  void noteWorkShiftBulkChange();
+  void noteScatteredEdgeWeightChange(const HighsInt iVar);
+  void noteScatteredEdgeWeightBulkChange();
+  std::vector<HighsInt> work_shift_changed_;
+  bool work_shift_bulk_change_ = true;
+  std::vector<HighsInt> scattered_edge_weight_changed_;
+  bool scattered_edge_weight_bulk_change_ = true;
 
+
+  // TRICERATOPS end
   // Interface methods
   void appendColsToVectors(const HighsInt num_new_col,
                            const vector<double>& colCost,
@@ -172,7 +209,7 @@ class HEkk {
   HighsDebugStatus debugNlaCheckInvert(
       const std::string message, const HighsInt alt_debug_level = -1) const;
   bool debugNlaScalingOk(const HighsLp& lp) const;
-
+  
   // Data members
   HighsCallback* callback_;
   HighsOptions* options_;
@@ -261,6 +298,7 @@ class HEkk {
   std::vector<double> primal_phase1_dual_;
 
   HighsSimplexStats simplex_stats_;
+
 
  private:
   bool isUnconstrainedLp() const;
@@ -401,7 +439,7 @@ class HEkk {
   bool debugOneNonbasicMoveVsWorkArraysOk(const HighsInt var) const;
 
   HighsDebugStatus debugNonbasicFreeColumnSet(
-      const HighsInt num_free_col, const HSet nonbasic_free_col_set) const;
+      const HighsInt num_free_col, const HSet& nonbasic_free_col_set) const;  // TRICERATOPS
   HighsDebugStatus debugRowMatrix() const;
   HighsDebugStatus devDebugDualSteepestEdgeWeights(const std::string message);
   HighsDebugStatus debugDualSteepestEdgeWeights(
@@ -414,6 +452,8 @@ class HEkk {
   friend class HEkkDual;
   friend class HEkkDualRow;
   friend class HEkkDualRHS;  // For  HEkkDualRHS::assessOptimality
+
+
 };
 
 #endif /* SIMPLEX_HEKK_H_ */

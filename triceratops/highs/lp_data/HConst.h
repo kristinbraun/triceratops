@@ -30,6 +30,7 @@ const HighsInt kHighsIInf32 = (std::numeric_limits<int>::max)();
 const double kHighsInf = std::numeric_limits<double>::infinity();
 const double kHighsUndefined = kHighsInf;
 const double kHighsTiny = 1e-14;
+const double customHighsTiny = 1e-10;  // TRICERATOPS
 const double kHighsMacheps = std::ldexp(1, -52);
 const double kHighsZero = 1e-50;
 const std::string kHighsOffString = "off";

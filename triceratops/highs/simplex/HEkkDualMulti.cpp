@@ -954,6 +954,10 @@ void HEkkDual::majorRollback() {
     // 4. Roll back cost
     ekk_instance_.info_.workShift_[finish->variable_in] = 0;
     ekk_instance_.info_.workShift_[finish->variable_out] = finish->shiftOut;
+    // TRICERATOPS begin
+    ekk_instance_.noteWorkShiftChange(finish->variable_in);
+    ekk_instance_.noteWorkShiftChange(finish->variable_out);
+    // TRICERATOPS end
 
     // 5. The iteration count
     ekk_instance_.iteration_count_--;

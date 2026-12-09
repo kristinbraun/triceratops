@@ -16,6 +16,10 @@
 #include "lp_data/HStruct.h"
 #include "util/HighsSparseMatrix.h"
 
+// TRICERATOPS begin
+#include "custom/PWLStructure.h"
+
+// TRICERATOPS end
 class HighsLp {
  public:
   HighsLp() { clear(); }
@@ -29,6 +33,18 @@ class HighsLp {
   std::vector<double> row_lower_;
   std::vector<double> row_upper_;
 
+  // TRICERATOPS begin
+  std::vector<Custom::PWLBlock> pwl_blocks_;
+  std::vector<HighsInt> nonblock_variables_;
+  std::vector<HighsInt> nonblock_logicals_;
+  std::vector<HighsInt> block_logicals_;
+  std::vector<Custom::VariableType> col_block_type_;
+  std::vector<HighsInt> col_block_idx_;
+  bool use_blocks_ = false;
+  HighsInt custom_variable_in = -1;
+  HighsInt custom_variable_out = -1;
+
+  // TRICERATOPS end
   HighsSparseMatrix a_matrix_;
 
   ObjSense sense_;
@@ -91,6 +107,11 @@ class HighsLp {
   void deleteCols(const HighsIndexCollection& index_collection);
   void deleteRows(const HighsIndexCollection& index_collection);
   void unapplyMods();
+  // TRICERATOPS begin
+  void priceByColumnWithLp(const bool quad_precision,
+                                      HVector& result, const HVector& column, HighsSimplexInfo& info,
+                                      const HighsInt debug_report = -2);
+  // TRICERATOPS end
   void clear();
 };
 

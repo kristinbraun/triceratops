@@ -283,6 +283,7 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
       //
       // Solve the scaled LP!
       //
+      ekk_instance.primal_taboo_exit_with_blocks_ = false;  // TRICERATOPS
       return_status = ekk_instance.solve();
       ekk_instance.unpermute();
       ekk_instance.undualize();
@@ -353,10 +354,15 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
                     highs_info.num_dual_infeasibilities,
                     highs_info.max_dual_infeasibility,
                     highs_info.sum_dual_infeasibilities);
-      // Determine whether refinement will take place
+      // TRICERATOPS begin
+      // Determine whether refinement will take place. A taboo exit of the
+      // primal simplex with breakpoints counts as its failure, so it is not
+      // rescued by solving the unscaled LP with the dual simplex.
+      // TRICERATOPS end
       refine_solution =
           options.simplex_unscaled_solution_strategy ==
               kSimplexUnscaledSolutionStrategyRefine &&
+          !ekk_instance.primal_taboo_exit_with_blocks_ &&  // TRICERATOPS
           (scaled_optimality_but_unscaled_infeasibilities ||
            scaled_model_status == HighsModelStatus::kInfeasible ||
            scaled_model_status == HighsModelStatus::kUnboundedOrInfeasible ||
@@ -445,7 +451,7 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object) {
         // simplex
         assert(num_unscaled_primal_infeasibilities > 0);
         if (options.simplex_strategy != kSimplexStrategyDual)
-          highsLogDev(
+          highsLogUser(  // TRICERATOPS
               options.log_options, HighsLogType::kInfo,
               "Forcing change from %s to %s\n",
               ekk_instance.simplexStrategyToString(options.simplex_strategy)

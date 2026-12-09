@@ -10,6 +10,7 @@
  */
 #include "util/HFactor.h"
 
+#include <ctime>  // TRICERATOPS
 #include <cassert>
 #include <iostream>
 
@@ -20,6 +21,7 @@
 #include "util/HVector.h"
 #include "util/HVectorBase.h"
 #include "util/HighsTimer.h"
+
 
 // std::vector, std::max and std::min used in HFactor.h for local
 // in-line functions, so HFactor.h has #include <algorithm>
@@ -239,13 +241,14 @@ void HFactor::setupGeneral(
 
   use_original_HFactor_logic = use_original_HFactor_logic_;
   update_method = update_method_;
-
+  
   // Allocate for working buffer
   iwork.reserve(num_row * 2);
   dwork.assign(num_row, 0);
 
   // Find Basis matrix limit size
   basis_matrix_limit_size = 0;
+  
 
   iwork.assign(num_row + 1, 0);
   for (HighsInt i = 0; i < num_col; i++) iwork[a_start[i + 1] - a_start[i]]++;
@@ -259,10 +262,12 @@ void HFactor::setupGeneral(
   b_start.resize(b_max_dim + 1, 0);
   b_index.resize(basis_matrix_limit_size);
   b_value.resize(basis_matrix_limit_size);
+  
 
   // Allocate space for pivot records
   const HighsInt permute_max_dim = max(num_row, num_basic);
   permute.resize(permute_max_dim);
+  
 
   // Allocate space for Markowitz matrices
   const HighsInt mc_dim = num_basic;
@@ -274,16 +279,19 @@ void HFactor::setupGeneral(
   mc_min_pivot.resize(mc_dim);
   mc_index.resize(basis_matrix_limit_size * kMCExtraEntriesMultiplier);
   mc_value.resize(basis_matrix_limit_size * kMCExtraEntriesMultiplier);
+  
 
   mr_start.resize(num_row);
   mr_count.resize(num_row);
   mr_space.resize(num_row);
   mr_count_before.resize(num_row);
   mr_index.resize(basis_matrix_limit_size * kMRExtraEntriesMultiplier);
+  
 
   mwz_column_mark.assign(num_row, 0);
   mwz_column_index.resize(num_row);
   mwz_column_array.assign(num_row, 0);
+  
 
   // Allocate space for count-link-list
   const HighsInt col_link_max_count = num_row;
@@ -291,6 +299,7 @@ void HFactor::setupGeneral(
   col_link_first.assign(col_link_max_count + 1, -1);
   col_link_next.resize(col_link_dim);
   col_link_last.resize(col_link_dim);
+  
 
   const HighsInt row_link_max_count = num_basic;
   const HighsInt row_link_dim = num_row;
@@ -299,6 +308,7 @@ void HFactor::setupGeneral(
   row_link_first.assign(row_link_max_count + 1, -1);
   row_link_next.resize(row_link_dim);
   row_link_last.resize(row_link_dim);
+  
 
   // Allocate space for L factor
   l_pivot_lookup.resize(num_row);
@@ -306,26 +316,31 @@ void HFactor::setupGeneral(
   l_start.reserve(num_row + 1);
   l_index.reserve(basis_matrix_limit_size * kLFactorExtraEntriesMultiplier);
   l_value.reserve(basis_matrix_limit_size * kLFactorExtraEntriesMultiplier);
+  
 
   lr_start.reserve(num_row + 1);
   lr_index.reserve(basis_matrix_limit_size * kLFactorExtraEntriesMultiplier);
   lr_value.reserve(basis_matrix_limit_size * kLFactorExtraEntriesMultiplier);
+  
 
   // Allocate space for U factor
   u_pivot_lookup.resize(num_row);
   u_pivot_index.reserve(num_row + kUFactorExtraVectors);
   u_pivot_value.reserve(num_row + kUFactorExtraVectors);
+  
 
   u_start.reserve(num_row + kUFactorExtraVectors + 1);
   u_last_p.reserve(num_row + kUFactorExtraVectors);
   u_index.reserve(basis_matrix_limit_size * kUFactorExtraEntriesMultiplier);
   u_value.reserve(basis_matrix_limit_size * kUFactorExtraEntriesMultiplier);
+  
 
   ur_start.reserve(num_row + kUFactorExtraVectors + 1);
   ur_lastp.reserve(num_row + kUFactorExtraVectors);
   ur_space.reserve(num_row + kUFactorExtraVectors);
   ur_index.reserve(basis_matrix_limit_size * kUFactorExtraEntriesMultiplier);
   ur_value.reserve(basis_matrix_limit_size * kUFactorExtraEntriesMultiplier);
+  
 
   // Allocate spaces for Update buffer
   pf_pivot_value.reserve(kPFFPivotEntries);
@@ -333,11 +348,13 @@ void HFactor::setupGeneral(
   pf_start.reserve(kPFVectors + 1);
   pf_index.reserve(basis_matrix_limit_size * kPFEntriesMultiplier);
   pf_value.reserve(basis_matrix_limit_size * kPFEntriesMultiplier);
+  
 
   // Set up the local HVector for use when RHS is
   // std::vector<double>.
   rhs_.setup(num_row);
   rhs_.count = -1;
+  
 }
 
 void HFactor::setupMatrix(const HighsInt* a_start_, const HighsInt* a_index_,

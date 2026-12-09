@@ -27,6 +27,7 @@ using std::set;
 void HEkkDualRow::setupSlice(HighsInt size) {
   workSize = size;
   workMove = ekk_instance_.basis_.nonbasicMove_.data();
+  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
   workDual = ekk_instance_.info_.workDual_.data();
   workRange = ekk_instance_.info_.workRange_.data();
   work_devex_index = ekk_instance_.info_.devex_index_.data();
@@ -95,6 +96,9 @@ void HEkkDualRow::choosePossible() {
     const HighsInt move = workMove[iCol];
     const double alpha = packValue[i] * move_out * move;
     if (alpha > Ta) {
+      // TRICERATOPS begin
+      // workData holds the columns with positive (negative) alpha
+      // TRICERATOPS end
       workData[workCount++] = make_pair(iCol, alpha);
       const double relax = workDual[iCol] * move + Td;
       if (workTheta * alpha > relax) workTheta = relax / alpha;
@@ -529,6 +533,7 @@ void HEkkDualRow::chooseFinalLargeAlpha(
 }
 
 void HEkkDualRow::updateFlip(HVector* bfrtColumn) {
+  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
   double* workDual = ekk_instance_.info_.workDual_.data();
   double dual_objective_value_change = 0;
   bfrtColumn->clear();
@@ -546,6 +551,7 @@ void HEkkDualRow::updateFlip(HVector* bfrtColumn) {
 }
 
 void HEkkDualRow::updateDual(double theta) {
+  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
   analysis->simplexTimerStart(UpdateDualClock);
   double* workDual = ekk_instance_.info_.workDual_.data();
   double dual_objective_value_change = 0;

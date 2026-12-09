@@ -63,6 +63,20 @@ enum iClockSimplex {
   Chuzr1Clock,                 //!< CHUZR - Primal stage 1
   Chuzr2Clock,                 //!< CHUZR - Primal stage 2
   ChuzcPrimalClock,            //!< CHUZC - Primal
+  // TRICERATOPS begin
+  ChuzcPrimalP2Clock,
+  LazyUpdateWorkDualClock,
+  CustomSteepestEdgeClock,
+  PriceDualClock,
+  CustomExperimentalClock1,
+  CustomDebugCheckDataClock,
+  CustomExperimentalClock2,
+  CustomExperimentalClock3,
+  CustomExperimentalClock4,
+  CustomExperimentalClock5,
+  CustomNLASetupClock,
+  CustomSetBasisClock,
+  // TRICERATOPS end
   ChuzcHyperInitialiselClock,  //!< CHUZC - Hyper-sparse initialisation
   ChuzcHyperBasicFeasibilityChangeClock,  //!< CHUZC - Hyper-sparse after phase
                                           //!< 1 basic feasibility changes
@@ -88,6 +102,7 @@ enum iClockSimplex {
   BtranBasicFeasibilityChangeClock,       //!< BTRAN - primal simplex phase 1
   BtranFullClock,                         //!< BTRAN - full RHS
   PriceClock,                             //!< PRICE - row p of tableau
+  CustomPriceClock,  // TRICERATOPS
   PriceBasicFeasibilityChangeClock,       //!< PRICE - primal simplex phase 1
   PriceFullClock,                         //!< PRICE - full
   FtranClock,                             //!< FTRAN - pivotal column
@@ -168,6 +183,21 @@ class SimplexTimer {
     clock[Chuzr1Clock] = timer_pointer->clock_def("CHUZR1");
     clock[Chuzr2Clock] = timer_pointer->clock_def("CHUZR2");
     clock[ChuzcPrimalClock] = timer_pointer->clock_def("CHUZC_PRIMAL");
+    // TRICERATOPS begin
+    clock[ChuzcPrimalP2Clock] = timer_pointer->clock_def("CUSTOM_CHUZC_P2");
+    clock[CustomExperimentalClock1] = timer_pointer->clock_def("CUSTOM_INITIALIZE_FOR_SOLVE_2");
+    clock[CustomDebugCheckDataClock] = timer_pointer->clock_def("CUSTOM_DEBUG_CHECK_DATA");
+    clock[CustomExperimentalClock2] = timer_pointer->clock_def("CUSTOM_ALLOC_HEKK_PRIMAL");
+    clock[CustomExperimentalClock3] = timer_pointer->clock_def("CUSTOM_EXP3");
+    clock[CustomExperimentalClock4] = timer_pointer->clock_def("CUSTOM_EXP4");
+    clock[CustomExperimentalClock5] = timer_pointer->clock_def("CUSTOM_EXP5");
+    
+    clock[CustomNLASetupClock] = timer_pointer->clock_def("NLA_SETUP");
+    clock[CustomSetBasisClock] = timer_pointer->clock_def("SET_BASIS");
+    clock[CustomSteepestEdgeClock] = timer_pointer->clock_def("CUSTOM_PSE");
+    clock[LazyUpdateWorkDualClock] = timer_pointer->clock_def("LAZY_UPDATE_WORK_DUAL_CLOCK");
+    clock[PriceDualClock] = timer_pointer->clock_def("CUSTOM_PRICE_DUAL_CLOCK");
+    // TRICERATOPS end
     clock[ChuzcHyperInitialiselClock] =
         timer_pointer->clock_def("CHUZC_HYPER_IZ");
     clock[ChuzcHyperBasicFeasibilityChangeClock] =
@@ -193,6 +223,7 @@ class SimplexTimer {
         timer_pointer->clock_def("BTRAN_FEAS");
     clock[BtranFullClock] = timer_pointer->clock_def("BTRAN_FULL");
     clock[PriceClock] = timer_pointer->clock_def("PRICE");
+    clock[CustomPriceClock] = timer_pointer->clock_def("CUSTOMPRICE");  // TRICERATOPS
     clock[PriceBasicFeasibilityChangeClock] =
         timer_pointer->clock_def("PRICE_FEAS");
     clock[PriceFullClock] = timer_pointer->clock_def("PRICE_FULL");
@@ -308,6 +339,20 @@ class SimplexTimer {
         ReportRebuildClock,
         PermWtClock,
         ChuzcPrimalClock,
+        // TRICERATOPS begin
+        ChuzcPrimalP2Clock,
+        CustomExperimentalClock1,
+        CustomDebugCheckDataClock,
+        CustomExperimentalClock2,
+        CustomExperimentalClock3,
+        CustomExperimentalClock4,
+        CustomExperimentalClock5,
+        CustomSetBasisClock,
+        CustomNLASetupClock,
+        CustomSteepestEdgeClock,
+        LazyUpdateWorkDualClock,
+        PriceDualClock,
+        // TRICERATOPS end
         ChuzcHyperInitialiselClock,
         ChuzcHyperBasicFeasibilityChangeClock,
         ChuzcHyperDualClock,
@@ -324,6 +369,7 @@ class SimplexTimer {
         Chuzr2Clock,
         BtranClock,
         PriceClock,
+        CustomPriceClock,  // TRICERATOPS
         BtranBasicFeasibilityChangeClock,
         PriceBasicFeasibilityChangeClock,
         UpdateDualBasicFeasibilityChangeClock,
@@ -378,9 +424,24 @@ class SimplexTimer {
         BtranBasicFeasibilityChangeClock,
         BtranFullClock,
         PriceClock,
+        CustomPriceClock,  // TRICERATOPS
         PriceBasicFeasibilityChangeClock,
         PriceFullClock,
         ChuzcPrimalClock,
+        // TRICERATOPS begin
+        ChuzcPrimalP2Clock,
+        CustomExperimentalClock1,
+        CustomExperimentalClock2,
+        CustomExperimentalClock3,
+        CustomExperimentalClock4,
+        CustomExperimentalClock5,
+        CustomDebugCheckDataClock,
+        CustomSetBasisClock,
+        CustomNLASetupClock,
+        CustomSteepestEdgeClock,
+        LazyUpdateWorkDualClock,
+        PriceDualClock,
+        // TRICERATOPS end
         ChuzcHyperInitialiselClock,
         ChuzcHyperClock,
         Chuzc0Clock,

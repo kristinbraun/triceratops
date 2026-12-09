@@ -12,6 +12,7 @@
 #define SIMPLEX_HEKKPRIMAL_H_
 
 #include <utility>
+#include <fstream>  // TRICERATOPS
 
 #include "simplex/HEkk.h"
 #include "util/HSet.h"
@@ -45,11 +46,21 @@ class HEkkPrimal {
   void solvePhase2();
   void cleanup();
   void rebuild();
+  // TRICERATOPS begin
+  // Anti-stalling (option simplex_primal_stall_iterations)
+  bool phase2Stalled();
+  void perturbAfterStall();
+  // rebuild() and iterate() with their wall-clock time added to
+  // the split of the primal simplex time in HEkk
+  void timedRebuild();
+  void timedIterate();
+  // TRICERATOPS end
 
   void iterate();
   void chuzc();
   void chooseColumn(const bool hyper_sparse = false);
   bool useVariableIn();
+  void refreshBlockDuals();  // TRICERATOPS
   void phase1ChooseRow();
   void chooseRow();
 
@@ -69,6 +80,12 @@ class HEkkPrimal {
   void hyperChooseColumnDualChange();
 
   void phase1ComputeDual();
+  // TRICERATOPS begin
+  void enterPhase1Cost();
+  void notePhase1Cost(const HighsInt iVar);
+  void leavePhase1Cost();
+  void resetPhase1Cost();
+  // TRICERATOPS end
   void phase1UpdatePrimal();
   void basicFeasibilityChangeBtran();
   void basicFeasibilityChangePrice();
@@ -173,15 +190,46 @@ class HEkkPrimal {
   HVector col_basic_feasibility_change;
   HVector row_basic_feasibility_change;
   HVector col_steepest_edge;
+  // TRICERATOPS begin
+  // Reduced costs in phase1ComputeDual, set up once per solve
+  HVector phase1_dual_row_;
+  bool phase1_dual_row_set_ = false;
+  // phase 1 costs without a pass over all variables per rebuild.
+  // While phase1_cost_active_, info.workCost_ holds the phase 1 costs,
+  // nonzero at most at the entries in phase1_cost_index_, and
+  // spare_cost_ holds the phase 2 costs. Otherwise info.workCost_ holds
+  // the phase 2 costs and spare_cost_ is all zero if spare_cost_zero_.
+  // Entering or leaving phase 1 swaps the two vectors. work_cost_is_lp_:
+  // the phase 2 costs are those set by HEkk::initialiseCost and
+  // info.workShift_ is zero, so leaving phase 1 need not reload them.
+  vector<double> spare_cost_;
+  vector<HighsInt> phase1_cost_index_;
+  bool phase1_cost_active_ = false;
+  bool spare_cost_zero_ = false;
+  bool work_cost_is_lp_ = false;
+  // TRICERATOPS end
   HighsRandom random_;  // Just for checking PSE weights
 
   double max_max_local_primal_infeasibility_;
   double max_max_ignored_violation_;
   double max_max_primal_correction_;
   HighsInt last_header_iteration_count_;
+  // TRICERATOPS begin
+  // Block columns rejected by useVariableIn since the last basis change or
+  // rebuild. Block pricing skips them, as workDual_ does for other columns.
+  std::vector<HighsInt> rejected_block_cols_;
+  // Computed minus y_block dual of the entering block column, set in
+  // useVariableIn and added to theta_dual in updateDual
+  double block_dual_correction_ = 0;
+  // Phase-2 objective value and iteration at the last change of the
+  // objective, and whether the perturbation was switched on after a stall
+  double stall_objective_ = 0;
+  HighsInt stall_start_iteration_ = -1;
+  bool stall_perturbation_done_ = false;
 
-  const HighsInt primal_correction_strategy =
+  HighsInt primal_correction_strategy =
       kSimplexPrimalCorrectionStrategyAlways;
+  // TRICERATOPS end
   double debug_max_relative_primal_steepest_edge_weight_error = 0;
 
   const HighsInt check_iter = 9999999;

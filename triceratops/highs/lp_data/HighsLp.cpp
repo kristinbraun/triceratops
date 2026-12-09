@@ -491,6 +491,37 @@ void HighsLp::unapplyMods() {
   this->mods_.clear();
 }
 
+// TRICERATOPS begin
+void HighsLp::priceByColumnWithLp(const bool quad_precision,
+                                      HVector& result, const HVector& column, HighsSimplexInfo& info,
+                                      const HighsInt debug_report) {
+  // Column-wise PRICE over the non-block columns only: result is the
+  // pivotal row row_ap, column is row_ep from the preceding BTRAN.
+  assert(this->a_matrix_.isColwise());
+  if (debug_report >= kDebugReportAll)
+    printf("\nHighsLp::priceByColumnWithLp:\n");
+  result.count = 0;
+  for (HighsInt iCol : this->nonblock_variables_) {
+    double value = 0;
+    if (quad_precision) {
+      HighsCDouble quad_value = 0.0;
+      for (HighsInt iEl = this->a_matrix_.start_[iCol]; iEl < this->a_matrix_.start_[iCol + 1];
+           iEl++)
+        quad_value += column.array[this->a_matrix_.index_[iEl]] * this->a_matrix_.value_[iEl];
+      value = (double)quad_value;
+    } else {
+      for (HighsInt iEl = this->a_matrix_.start_[iCol]; iEl < this->a_matrix_.start_[iCol + 1];
+           iEl++)
+        value += column.array[this->a_matrix_.index_[iEl]] * this->a_matrix_.value_[iEl];
+    }
+    if (fabs(value) > kHighsTiny) {
+      result.array[iCol] = value;
+      result.index[result.count++] = iCol;
+    }
+  }
+}
+
+// TRICERATOPS end
 void HighsLpMods::clear() {
   this->save_non_semi_variable_index.clear();
   this->save_inconsistent_semi_variable_index.clear();
@@ -562,3 +593,5 @@ void HighsNameHash::update(int index, const std::string& old_name,
 }
 
 void HighsNameHash::clear() { this->name2index.clear(); }
+
+

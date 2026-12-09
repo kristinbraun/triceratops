@@ -315,6 +315,10 @@ const string kHipoMetisString = "metis";
 const string kHipoAmdString = "amd";
 const string kHipoRcmString = "rcm";
 
+// TRICERATOPS begin
+const string kBreakpointFileString = "breakpoint_file";
+
+// TRICERATOPS end
 struct HighsOptionsStruct {
   // Run-time options read from the command line
   std::string presolve;
@@ -353,6 +357,10 @@ struct HighsOptionsStruct {
   HighsInt simplex_crash_strategy;
   HighsInt simplex_dual_edge_weight_strategy;
   HighsInt simplex_primal_edge_weight_strategy;
+  // TRICERATOPS begin
+  HighsInt simplex_primal_correction_strategy;
+  HighsInt simplex_primal_stall_iterations;
+  // TRICERATOPS end
   HighsInt simplex_iteration_limit;
   HighsInt simplex_update_limit;
   HighsInt simplex_min_concurrency;
@@ -493,6 +501,12 @@ struct HighsOptionsStruct {
   HighsInt mip_lifting_for_probing;
   bool mip_allow_cut_separation_at_nodes;
 
+  // TRICERATOPS begin
+  std::string breakpoint_file;
+  bool breakpoint_hull_from_file;
+  bool use_block_structure;
+
+  // TRICERATOPS end
   // Logging callback identifiers
   HighsLogOptions log_options;
   virtual ~HighsOptionsStruct() {}
@@ -532,6 +546,10 @@ struct HighsOptionsStruct {
         simplex_crash_strategy(0),
         simplex_dual_edge_weight_strategy(0),
         simplex_primal_edge_weight_strategy(0),
+        // TRICERATOPS begin
+        simplex_primal_correction_strategy(kSimplexPrimalCorrectionStrategyAlways),
+        simplex_primal_stall_iterations(0),
+        // TRICERATOPS end
         simplex_iteration_limit(0),
         simplex_update_limit(0),
         simplex_min_concurrency(0),
@@ -650,7 +668,11 @@ struct HighsOptionsStruct {
         mip_root_presolve_only(false),
         mip_lifting_for_probing(-1),
         // clang-format off
-        mip_allow_cut_separation_at_nodes(true) {};
+        // TRICERATOPS begin
+        mip_allow_cut_separation_at_nodes(true),
+        breakpoint_file(""),
+        breakpoint_hull_from_file(false) {};
+        // TRICERATOPS end
   // clang-format on
 };
 
@@ -900,6 +922,27 @@ class HighsOptions : public HighsOptionsStruct {
         kSimplexEdgeWeightStrategyMax);
     records.push_back(record_int);
 
+    // TRICERATOPS begin
+    record_int = new OptionRecordInt(
+        "simplex_primal_correction_strategy",
+        "Primal simplex bound correction: 0 => no bound shift; "
+        "2 => shift violated bounds",
+        advanced, &simplex_primal_correction_strategy,
+        kSimplexPrimalCorrectionStrategyNone,
+        kSimplexPrimalCorrectionStrategyAlways,
+        kSimplexPrimalCorrectionStrategyAlways);
+    records.push_back(record_int);
+
+    record_int = new OptionRecordInt(
+        "simplex_primal_stall_iterations",
+        "Primal simplex with bound perturbation off: "
+        "switch the bound perturbation (of the non-block columns) on after "
+        "this many phase-2 iterations without a change of the objective "
+        "value; 0 => never",
+        advanced, &simplex_primal_stall_iterations, 0, 0, kHighsIInf);
+    records.push_back(record_int);
+
+    // TRICERATOPS end
     record_int = new OptionRecordInt(
         "simplex_iteration_limit",
         "Iteration limit for simplex solver when solving LPs, but not "
@@ -1629,6 +1672,24 @@ class HighsOptions : public HighsOptionsStruct {
         advanced, &centring_ratio_tolerance, 0, 100, kHighsInf);
     records.push_back(record_double);
 
+    // TRICERATOPS begin
+    record_string =
+        new OptionRecordString(kBreakpointFileString,
+                               "Breakpoint File.",
+                               advanced, &breakpoint_file, "");
+    records.push_back(record_string);
+
+    record_bool = new OptionRecordBool(
+        "breakpoint_hull_from_file",
+        "Take the lower and upper chains of the blocks from the breakpoint "
+        "file instead of computing them "
+        "from the matrix at the start of the run clock",
+        advanced, &breakpoint_hull_from_file, false);
+    records.push_back(record_bool);
+
+    
+
+    // TRICERATOPS end
     // Set up the log_options aliases
     log_options.clear();
     log_options.log_stream =

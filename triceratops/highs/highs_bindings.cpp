@@ -1249,6 +1249,10 @@ PYBIND11_MODULE(_core, m, py::mod_gil_not_used()) {
                      &HighsOptions::simplex_dual_edge_weight_strategy)
       .def_readwrite("simplex_primal_edge_weight_strategy",
                      &HighsOptions::simplex_primal_edge_weight_strategy)
+      // TRICERATOPS begin
+      .def_readwrite("simplex_primal_correction_strategy",
+                     &HighsOptions::simplex_primal_correction_strategy)
+      // TRICERATOPS end
       .def_readwrite("simplex_iteration_limit",
                      &HighsOptions::simplex_iteration_limit)
       .def_readwrite("simplex_update_limit",

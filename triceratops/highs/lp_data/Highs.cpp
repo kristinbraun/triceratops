@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>  // TRICERATOPS
 #include <csignal>
 #include <functional>
 #include <iostream>
@@ -938,6 +939,38 @@ HighsStatus Highs::run() {
     status = this->readBasis(this->options_.read_basis_file);
   if (this->options_.write_model_file != "")
     status = this->writeModel(this->options_.write_model_file);
+  // TRICERATOPS begin
+  if (this->options_.breakpoint_file != ""){
+    // The blocks refer to the columns and rows of the LP as read, which
+    // presolve would change, so the block structure needs presolve=off;
+    // "choose" is switched off, "on" is an error
+    if (this->options_.presolve == kHighsOnString) {
+      highsLogUser(options_.log_options, HighsLogType::kError,
+                   "breakpoint_file requires presolve=off\n");
+      return HighsStatus::kError;
+    }
+    if (this->options_.presolve != kHighsOffString) {
+      highsLogUser(options_.log_options, HighsLogType::kWarning,
+                   "breakpoint_file: presolve switched off\n");
+      this->options_.presolve = kHighsOffString;
+    }
+    // Reading the breakpoint file and setting up the blocks happens
+    // before the run clock starts; log its wall time separately
+    const auto read_start = std::chrono::steady_clock::now();
+    status = this->readBreakpoints(this->options_.breakpoint_file);
+    const double read_time = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - read_start).count();
+    highsLogUser(options_.log_options, HighsLogType::kInfo,
+                 "Breakpoint file read time: %.6f\n", read_time);
+    // The chains of the blocks are computed at the start of the run
+    // clock (optimizeModel). With breakpoint_hull_from_file the chains of the
+    // file are used and the hull is only timed and checked there.
+    if (status == HighsStatus::kOk) {
+      this->block_hulls_pending_ = true;
+      this->options_.use_block_structure = true;
+    }
+  }
+  // TRICERATOPS end
 
   if (status != HighsStatus::kOk) return status;
 
@@ -1147,6 +1180,17 @@ HighsStatus Highs::calledOptimizeModel() {
   }
   // Ensure that the LP (and any simplex LP) has the matrix column-wise
   model_.lp_.ensureColwise();
+  // TRICERATOPS begin
+  // Lower and upper chains of the blocks, inside the run clock and
+  // before scaling, from the matrix as HiGHS has read it
+  if (block_hulls_pending_) {
+    block_hulls_pending_ = false;
+    if (Custom::computeBlockHulls(options_, model_.lp_,
+                                  !options_.breakpoint_hull_from_file) !=
+        HighsStatus::kOk)
+      return returnFromOptimizeModel(HighsStatus::kError, undo_mods);
+  }
+  // TRICERATOPS end
   // Ensure that the matrix has no large values
   if (model_.lp_.a_matrix_.hasLargeValue(options_.large_matrix_value)) {
     highsLogUser(options_.log_options, HighsLogType::kError,
@@ -3492,6 +3536,12 @@ HighsStatus Highs::readSolution(const std::string& filename,
                           style);
 }
 
+// TRICERATOPS begin
+HighsStatus Highs::readBreakpoints(const std::string& filename){
+  return Custom::readBreakpointsFile(filename, options_, model_.lp_);
+}
+
+// TRICERATOPS end
 HighsStatus Highs::assessPrimalSolution(bool& valid, bool& integral,
                                         bool& feasible) const {
   return assessLpPrimalSolution("", options_, model_.lp_, solution_, valid,
@@ -4842,6 +4892,17 @@ void Highs::reportSolvedLpQpStats() {
     double run_time = timer_.read();
     highsLogUser(log_options, HighsLogType::kInfo,
                  "HiGHS run time      : %13.2f\n", run_time);
+    // TRICERATOPS begin
+    // Split of the run time. Everything outside iterate(),
+    // rebuild() and the dual clean-up of the primal simplex is setup and
+    // teardown
+    highsLogUser(log_options, HighsLogType::kInfo,
+                 "Primal time split   : run %.6f iterate %.6f rebuild %.6f "
+                 "cleanup %.6f\n",
+                 run_time, ekk_instance_.primal_iterate_time_,
+                 ekk_instance_.primal_rebuild_time_,
+                 ekk_instance_.primal_cleanup_time_);
+    // TRICERATOPS end
   }
 }
 

@@ -1106,9 +1106,144 @@ bool equilibrationScaleMatrix(const HighsOptions& options, HighsLp& lp,
   double min_allow_row_scale = min_allow_scale;
   double max_allow_row_scale = max_allow_scale;
 
-  // Search up to 6 times
+  // TRICERATOPS begin
+  // Block-preserving equilibration. With block
+  // structure all lambda columns of a block get one common column factor, so
+  // that the reduced costs of a block stay an affine function of its (scaled)
+  // breakpoint data; rows, including the three block rows, and all other
+  // columns are free. The block descriptors are recomputed from the scaled
+  // matrix in HEkk::initialiseForSolve. Instead of the six rounds below:
+  // 20 rounds of
+  // geometric-mean scaling in the log domain, rows first, then columns (over
+  // all columns of a block for its lambda columns), costs not included, no
+  // limit on the factors; rounding to powers of two follows below.
+  // col_group[iCol] is a block index for lambda columns, -1 otherwise.
+  if (lp.use_blocks_ && !lp.pwl_blocks_.empty()) {
+    vector<HighsInt> col_group(numCol, -1);
+    HighsInt num_group = 0;
+    for (const Custom::PWLBlock& block : lp.pwl_blocks_) {
+      for (HighsInt iCol : block.all_cols) col_group[iCol] = num_group;
+      num_group++;
+    }
+    // Scaling unit of a column: the column itself outside blocks, numCol +
+    // block index for lambda columns.
+    //
+    // log|a| is computed once per
+    // nonzero. Within a block all lambda columns have the same log factor lc
+    // and within a row all entries the same log factor lr, so the min (max)
+    // over the entries of a block in a row of la + lr + lc is attained at the
+    // min (max) of la: floating-point addition is monotone. These min and max
+    // are computed once per (block, row) pair, and each round only visits the
+    // pairs and the entries of the columns outside blocks.
+    const HighsInt num_unit = numCol + num_group;
+    vector<HighsInt> col_unit(numCol);
+    for (HighsInt iCol = 0; iCol < numCol; iCol++)
+      col_unit[iCol] = col_group[iCol] >= 0 ? numCol + col_group[iCol] : iCol;
+    const HighsInt num_nz = Astart[numCol];
+    vector<double> log_abs_value(num_nz, 0.0);
+    for (HighsInt k = 0; k < num_nz; k++)
+      if (Avalue[k] != 0) log_abs_value[k] = log(fabs(Avalue[k]));
+    // columns of each group (counting sort by col_group)
+    vector<HighsInt> group_start(num_group + 1, 0);
+    for (HighsInt iCol = 0; iCol < numCol; iCol++)
+      if (col_group[iCol] >= 0) group_start[col_group[iCol] + 1]++;
+    for (HighsInt group = 0; group < num_group; group++)
+      group_start[group + 1] += group_start[group];
+    vector<HighsInt> group_col(group_start[num_group]);
+    {
+      vector<HighsInt> next(group_start.begin(), group_start.end() - 1);
+      for (HighsInt iCol = 0; iCol < numCol; iCol++)
+        if (col_group[iCol] >= 0) group_col[next[col_group[iCol]]++] = iCol;
+    }
+    // (group, row) pairs with the min and max of log|a| over the nonzeros
+    vector<HighsInt> pair_unit, pair_row;
+    vector<double> pair_lo, pair_hi;
+    {
+      vector<HighsInt> row_pair(numRow, -1);
+      for (HighsInt group = 0; group < num_group; group++) {
+        const size_t first_pair = pair_row.size();
+        for (HighsInt g = group_start[group]; g < group_start[group + 1]; g++) {
+          const HighsInt iCol = group_col[g];
+          for (HighsInt k = Astart[iCol]; k < Astart[iCol + 1]; k++) {
+            if (Avalue[k] == 0) continue;
+            const HighsInt iRow = Aindex[k];
+            HighsInt p = row_pair[iRow];
+            if (p < 0) {
+              p = (HighsInt)pair_row.size();
+              row_pair[iRow] = p;
+              pair_unit.push_back(numCol + group);
+              pair_row.push_back(iRow);
+              pair_lo.push_back(log_abs_value[k]);
+              pair_hi.push_back(log_abs_value[k]);
+            } else {
+              pair_lo[p] = min(pair_lo[p], log_abs_value[k]);
+              pair_hi[p] = max(pair_hi[p], log_abs_value[k]);
+            }
+          }
+        }
+        for (size_t p = first_pair; p < pair_row.size(); p++) row_pair[pair_row[p]] = -1;
+      }
+    }
+    const HighsInt num_pair = (HighsInt)pair_row.size();
+    vector<double> log_row(numRow, 0.0);
+    vector<double> log_unit(num_unit, 0.0);
+    vector<double> lo, hi;
+    for (HighsInt round = 0; round < 20; round++) {
+      // rows
+      lo.assign(numRow, finite_infinity);
+      hi.assign(numRow, -finite_infinity);
+      for (HighsInt iCol = 0; iCol < numCol; iCol++) {
+        if (col_group[iCol] >= 0) continue;
+        const double lc = log_unit[iCol];
+        for (HighsInt k = Astart[iCol]; k < Astart[iCol + 1]; k++) {
+          if (Avalue[k] == 0) continue;
+          const HighsInt iRow = Aindex[k];
+          const double v = log_abs_value[k] + log_row[iRow] + lc;
+          lo[iRow] = min(lo[iRow], v);
+          hi[iRow] = max(hi[iRow], v);
+        }
+      }
+      for (HighsInt p = 0; p < num_pair; p++) {
+        const HighsInt iRow = pair_row[p];
+        const double lc = log_unit[pair_unit[p]];
+        lo[iRow] = min(lo[iRow], pair_lo[p] + log_row[iRow] + lc);
+        hi[iRow] = max(hi[iRow], pair_hi[p] + log_row[iRow] + lc);
+      }
+      for (HighsInt iRow = 0; iRow < numRow; iRow++)
+        if (lo[iRow] < finite_infinity) log_row[iRow] -= (lo[iRow] + hi[iRow]) / 2;
+      // columns and groups
+      lo.assign(num_unit, finite_infinity);
+      hi.assign(num_unit, -finite_infinity);
+      for (HighsInt iCol = 0; iCol < numCol; iCol++) {
+        if (col_group[iCol] >= 0) continue;
+        const double lc = log_unit[iCol];
+        for (HighsInt k = Astart[iCol]; k < Astart[iCol + 1]; k++) {
+          if (Avalue[k] == 0) continue;
+          const double v = log_abs_value[k] + log_row[Aindex[k]] + lc;
+          lo[iCol] = min(lo[iCol], v);
+          hi[iCol] = max(hi[iCol], v);
+        }
+      }
+      for (HighsInt p = 0; p < num_pair; p++) {
+        const HighsInt unit = pair_unit[p];
+        const HighsInt iRow = pair_row[p];
+        const double lc = log_unit[unit];
+        lo[unit] = min(lo[unit], pair_lo[p] + log_row[iRow] + lc);
+        hi[unit] = max(hi[unit], pair_hi[p] + log_row[iRow] + lc);
+      }
+      for (HighsInt unit = 0; unit < num_unit; unit++)
+        if (lo[unit] < finite_infinity) log_unit[unit] -= (lo[unit] + hi[unit]) / 2;
+    }
+    for (HighsInt iRow = 0; iRow < numRow; iRow++) rowScale[iRow] = exp(log_row[iRow]);
+    for (HighsInt iCol = 0; iCol < numCol; iCol++) colScale[iCol] = exp(log_unit[col_unit[iCol]]);
+  }
+  // Declared outside the six rounds, since they are used again below
   vector<double> row_min_value(numRow, finite_infinity);
   vector<double> row_max_value(numRow, 1 / finite_infinity);
+  if (!(lp.use_blocks_ && !lp.pwl_blocks_.empty())) {
+
+  // Search up to 6 times
+  // TRICERATOPS end
   for (HighsInt search_count = 0; search_count < 6; search_count++) {
     // Find column scale, prepare row data
     for (HighsInt iCol = 0; iCol < numCol; iCol++) {
@@ -1148,6 +1283,9 @@ bool equilibrationScaleMatrix(const HighsOptions& options, HighsLp& lp,
     row_min_value.assign(numRow, finite_infinity);
     row_max_value.assign(numRow, 1 / finite_infinity);
   }
+  // TRICERATOPS begin
+  }  // end of the six rounds of HiGHS (no block structure)
+  // TRICERATOPS end
   // Make it numerically better
   // Also determine the max and min row and column scaling factors
   double min_col_scale = finite_infinity;

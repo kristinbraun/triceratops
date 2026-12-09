@@ -20,6 +20,7 @@ set(include_dirs
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/highs/simplex>
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/highs/test_kkt>
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/highs/util>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/highs/custom>  # TRICERATOPS
   $<BUILD_INTERFACE:${HIGHS_BINARY_DIR}>)
 
 set(cupdlp_sources
@@ -437,7 +438,11 @@ set(highs_sources
     util/HighsUtils.cpp
     util/HSet.cpp
     util/HVectorBase.cpp
-    util/stringutil.cpp)
+    # TRICERATOPS begin
+    util/stringutil.cpp
+    custom/CReadBreakpoints.cpp
+    custom/PWLStructure.cpp)
+    # TRICERATOPS end
 
 # add catch header?
 set(highs_headers
@@ -600,5 +605,10 @@ set(highs_headers
     util/HVector.h
     util/HVectorBase.h
     util/stringutil.h
+    # TRICERATOPS begin
+    custom/CReadBreakpoints.h
+    custom/PWLStructure.h
+    custom/CStatus.h
+    # TRICERATOPS end
     Highs.h
   )

@@ -1431,7 +1431,7 @@ bool HEkk::debugOneNonbasicMoveVsWorkArraysOk(const HighsInt var) const {
 }
 
 HighsDebugStatus HEkk::debugNonbasicFreeColumnSet(
-    const HighsInt num_free_col, const HSet nonbasic_free_col_set) const {
+    const HighsInt num_free_col, const HSet& nonbasic_free_col_set) const {  // TRICERATOPS
   const HighsOptions& options = *(this->options_);
   if (options.highs_debug_level < kHighsDebugLevelCheap)
     return HighsDebugStatus::kNotChecked;

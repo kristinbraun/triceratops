@@ -428,8 +428,7 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
   } else {
     scale_status = "non-NULL";
   }
-  //  if (options_->highs_debug_level < kHighsDebugLevelCheap) return
-  //  HighsDebugStatus::kOk;
+  if (options_->highs_debug_level < kHighsDebugLevelCheap) return HighsDebugStatus::kOk;  // TRICERATOPS
   HighsLp check_lp = *lp_;
   bool error0_found = false;
   bool error1_found = false;

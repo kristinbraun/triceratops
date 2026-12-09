@@ -825,7 +825,10 @@ if(NOT FAST_BUILD)
     ${PROJECT_SOURCE_DIR}/highs/qpsolver
     ${PROJECT_SOURCE_DIR}/highs/simplex
     ${PROJECT_SOURCE_DIR}/highs/test_kkt
-    ${PROJECT_SOURCE_DIR}/highs/util)
+    # TRICERATOPS begin
+    ${PROJECT_SOURCE_DIR}/highs/util
+    ${PROJECT_SOURCE_DIR}/highs/custom)
+    # TRICERATOPS end
 
   # explicitly switch on colored output for ninja
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

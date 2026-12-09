@@ -71,7 +71,7 @@ void reportSimplexPhaseIterations(const HighsLogOptions& log_options,
     iteration_report << "PrSwap " << delta_primal_bound_swap << "; ";
   }
 
-  highsLogDev(log_options, HighsLogType::kInfo,
-              "Simplex iterations: %sTotal %" HIGHSINT_FORMAT "\n",
+  highsLogUser(log_options, HighsLogType::kInfo,  // TRICERATOPS
+               "Simplex iterations: %sTotal %" HIGHSINT_FORMAT "\n",
               iteration_report.str().c_str(), delta_iteration_count);
 }

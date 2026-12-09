@@ -145,6 +145,7 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
     // all. Also ensure that the scattering vector is the right size
     ekk_instance_.dual_edge_weight_.assign(solver_num_row, 1.0);
     ekk_instance_.scattered_dual_edge_weight_.resize(solver_num_tot);
+    ekk_instance_.noteScatteredEdgeWeightBulkChange();  // TRICERATOPS
     if (edge_weight_mode == EdgeWeightMode::kSteepestEdge) {
       // Intending to using dual steepest edge weights
       //
@@ -184,6 +185,7 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
   }
   // Resize the copy of scattered edge weights for backtracking
   info.backtracking_basis_edge_weight_.resize(solver_num_tot);
+  ekk_instance_.noteScatteredEdgeWeightBulkChange();  // TRICERATOPS
 
   if (perturb_costs) {
     // Compute the dual values with perturbed costs
@@ -1044,7 +1046,10 @@ void HEkkDual::rebuild() {
   //  kHighsDebugLevelExpensive;
   ekk_instance_.debugNlaCheckInvert("HEkkDual::rebuild", alt_debug_level);
 
-  if (!ekk_instance_.status_.has_ar_matrix) {
+  // TRICERATOPS begin
+  // With block structure the row-wise matrix is not maintained
+  if (!ekk_instance_.status_.has_ar_matrix && !ekk_instance_.lp_.use_blocks_) {
+  // TRICERATOPS end
     // Don't have the row-wise matrix, so reinitialise it
     //
     // Should only happen when backtracking
@@ -1155,8 +1160,12 @@ void HEkkDual::cleanup() {
   ekk_instance_.initialiseBound(SimplexAlgorithm::kDual, solve_phase);
   // Possibly take a copy of the original duals before recomputing them
   vector<double> original_workDual;
-  if (ekk_instance_.options_->highs_debug_level > kHighsDebugLevelCheap)
+  // TRICERATOPS begin
+  if (ekk_instance_.options_->highs_debug_level > kHighsDebugLevelCheap){
+    ekk_instance_.lazyUpdateWorkDual();
     original_workDual = info.workDual_;
+  }
+  // TRICERATOPS end
   // Compute the dual values
   ekk_instance_.computeDual();
   // Possibly analyse the change in duals
@@ -1426,6 +1435,7 @@ void HEkkDual::chooseRow() {
     dualRHS.chooseNormal(&row_out);
     if (row_out == kNoRowChosen) {
       // No index found so may be dual optimal.
+
       rebuild_reason = kRebuildReasonPossiblyOptimal;
       return;
     }
@@ -2193,6 +2203,29 @@ void HEkkDual::updatePrimal(HVector* DSE_Vector) {
   // contribution from forming row_ep = B^{-T}e_p.
   ekk_instance_.total_synthetic_tick_ += col_aq.synthetic_tick;
   ekk_instance_.total_synthetic_tick_ += DSE_Vector->synthetic_tick;
+  // TRICERATOPS begin
+  if (this->ekk_instance_.lp_.use_blocks_) {
+    // Update the basic columns recorded by the blocks
+    Custom::VariableType in_bt = this->ekk_instance_.lp_.col_block_type_[variable_in];
+    Custom::VariableType out_bt;
+    if (variable_out >= this->ekk_instance_.lp_.num_col_) {
+      out_bt = Custom::VariableType::cNonblock;
+    }
+    else {
+      out_bt = this->ekk_instance_.lp_.col_block_type_[variable_out];
+    }
+    if (out_bt == Custom::VariableType::cExtreme) {
+      HighsInt out_block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_out];
+      Custom::PWLBlock* out_block = &(this->ekk_instance_.lp_.pwl_blocks_[out_block_idx]);
+      out_block->remove_basis_index(variable_out);
+    }
+    if (in_bt == Custom::VariableType::cExtreme) {
+      HighsInt in_block_idx = this->ekk_instance_.lp_.col_block_idx_[variable_in];
+      Custom::PWLBlock* in_block = &(this->ekk_instance_.lp_.pwl_blocks_[in_block_idx]);
+      in_block->add_basis_index(variable_in);
+    }
+  }
+  // TRICERATOPS end
 }
 
 // Record the shift in the cost of a particular column
@@ -2203,6 +2236,7 @@ void HEkkDual::shiftCost(const HighsInt iCol, const double amount) {
   if (!amount) return;
   double use_amount = amount;
   info.workShift_[iCol] = use_amount;
+  ekk_instance_.noteWorkShiftChange(iCol);  // TRICERATOPS
   // Analysis
   const double shift = fabs(use_amount);
   analysis->net_num_single_cost_shift++;
@@ -2215,8 +2249,12 @@ void HEkkDual::shiftCost(const HighsInt iCol, const double amount) {
 void HEkkDual::shiftBack(const HighsInt iCol) {
   HighsSimplexInfo& info = ekk_instance_.info_;
   if (!info.workShift_[iCol]) return;
+  // TRICERATOPS begin
+  ekk_instance_.lazyUpdateWorkDual();
   info.workDual_[iCol] -= info.workShift_[iCol];
   info.workShift_[iCol] = 0;
+  ekk_instance_.noteWorkShiftChange(iCol);
+  // TRICERATOPS end
   // Analysis
   analysis->net_num_single_cost_shift--;
 }
@@ -2360,6 +2398,7 @@ void HEkkDual::computeDualInfeasibilitiesWithFixedVariableFlips() {
   const HighsInt num_tot = lp.num_col_ + lp.num_row_;
   // Possibly verify that nonbasicMove is correct for fixed variables
   // debugFixedNonbasicMove(ekk_instance_);
+  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
   for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
     if (!basis.nonbasicFlag_[iVar]) continue;
     // Nonbasic column
@@ -2415,6 +2454,7 @@ void HEkkDual::correctDualInfeasibilities(HighsInt& free_infeasibility_count) {
   double max_dual_infeasibility_for_shift = 0;
   double sum_dual_infeasibilities_for_shift = 0;
   const HighsInt num_tot = lp.num_col_ + lp.num_row_;
+  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
   for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
     if (!basis.nonbasicFlag_[iVar]) continue;
     // Nonbasic column
@@ -2654,6 +2694,7 @@ void HEkkDual::assessPhase1OptimalityUnperturbed() {
 }
 
 void HEkkDual::exitPhase1ResetDuals() {
+  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
   const HighsLp& lp = ekk_instance_.lp_;
   const SimplexBasis& basis = ekk_instance_.basis_;
   HighsSimplexInfo& info = ekk_instance_.info_;
@@ -2777,6 +2818,7 @@ bool HEkkDual::bailoutOnDualObjective() {
 }
 
 bool HEkkDual::reachedExactObjectiveBound() {
+  ekk_instance_.lazyUpdateWorkDual();  // TRICERATOPS
   // Solving a minimization in dual simplex phase 2, and dual
   // objective exceeds the prescribed upper bound. However, costs
   // will be perturbed, so need to check whether exact dual

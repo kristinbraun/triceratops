@@ -436,6 +436,10 @@ void HEkkDualRHS::createArrayOfPrimalInfeasibilities() {
 void HEkkDualRHS::createInfeasList(double columnDensity) {
   HighsInt numRow = ekk_instance_.lp_.num_row_;
   double* dwork = ekk_instance_.scattered_dual_edge_weight_.data();
+  // TRICERATOPS begin
+  // dwork is used as workspace
+  ekk_instance_.noteScatteredEdgeWeightBulkChange();
+  // TRICERATOPS end
 
   // 1. Build the full list
   fill_n(workMark.data(), numRow, 0);
