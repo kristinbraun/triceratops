@@ -1,7 +1,8 @@
 cff-version: 1.2.0
 message: >-
   If you use TRICERATOPS, the generator or the data, please cite the paper
-  given under preferred-citation.
+  given under preferred-citation. The code is under the MIT license; the
+  instances and the data of the study are under CC BY 4.0 (see LICENSE).
 type: software
 title: >-
   TRICERATOPS: block pricing in the primal simplex method of HiGHS for LP
@@ -24,10 +25,8 @@ authors:
     given-names: Florian
     orcid: "https://orcid.org/0000-0003-3583-9925"
     affiliation: Friedrich-Alexander-Universität Erlangen-Nürnberg
-version: 1.0.0
-license:
-  - MIT
-  - CC-BY-4.0
+version: 1.0.1
+license: MIT
 keywords:
   - simplex method
   - pricing
