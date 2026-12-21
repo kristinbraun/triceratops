@@ -25,7 +25,7 @@ authors:
     given-names: Florian
     orcid: "https://orcid.org/0000-0003-3583-9925"
     affiliation: Friedrich-Alexander-Universität Erlangen-Nürnberg
-version: 1.0.1
+version: 1.0.3
 license: MIT
 keywords:
   - simplex method

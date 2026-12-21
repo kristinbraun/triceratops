@@ -47,10 +47,10 @@ QUANTITIES = [
 ]
 # compact chapter table: (column, label, statistic, format)
 CHAPTER_ROWS = [
-    ("median", [("rows", "rows"), ("cols", "columns"), ("nonzeros", "nonzeros"),
+    ("median", [("rows", "rows"), ("cols", "columns"), ("nonzeros", "non-zeros"),
                 ("density", r"density [\%]"), ("k", "nonlinearities $k$"),
                 ("block_col_share", r"block columns [\%]")]),
-    ("max", [("rows", "rows"), ("cols", "columns"), ("nonzeros", "nonzeros"),
+    ("max", [("rows", "rows"), ("cols", "columns"), ("nonzeros", "non-zeros"),
              ("k", "nonlinearities $k$")]),
 ]
 CHAPTER_DIGITS = {"density": 2, "block_col_share": 1}

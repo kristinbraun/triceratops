@@ -22,10 +22,11 @@ STEPS = (
     ["eval_hull_rerun.py"],
     # all tables and figures, the run sets
     ["make_all.py"],
-    # statistics of the test set (Table 7.1) and the instance list (App. A.5)
+    # statistics of the test set (Table 6.1) and the instance list (App. A.5)
     ["instance_stats.py"],
     ["instance_list.py"],
-    # numbers of the text: growth on the complete instances, unsolved runs,
+    # numbers of the text and the runtime decomposition (Table 6.4): growth
+    # on the complete instances, unsolved runs,
     # lambda ablation, breakpoint file read time
     ["numbers_noscale.py"],
 )

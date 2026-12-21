@@ -5,7 +5,9 @@ mean from 10 to 10,000 and from 1,000 to 10,000 breakpoints on the complete
 instances and on those of the runtime decomposition (with the setup), the unsolved
 runs of TRI and lambda with the lambda ablation (results_ns_ablation.csv) and
 the standard solvers on them, lambda / H13-primal, and the breakpoint file read
-time. Usage: python numbers_noscale.py
+time. It also writes the table of the runtime decomposition,
+tables/decomposition_chapter.tex (log_pricing, Sec. 6.4; added 14 December 2026).
+Usage: python numbers_noscale.py
 """
 
 import os
@@ -20,8 +22,9 @@ ABL_ARMS = {"without_presolve_default": "presolve", "without_devex_default": "De
             "without_all_default": "options of H13-primal"}
 
 
-def decomposition_growth():
-    """Growth from 10 to 10,000 breakpoints on the instances of the runtime
+def decomposition_parts():
+    """Parts of the runtime on the instances of the runtime decomposition, used by
+    decomposition_growth() and decomposition_table(). Growth from 10 to 10,000 breakpoints on the instances of the runtime
     decomposition (common.allbp_instances()), as
     in the text of Sec. 7.4: shifted geometric means (shift 1 s) of the
     runtime (floored at TIME_FLOOR), of the time of the primal iterations
@@ -43,6 +46,8 @@ def decomposition_growth():
         "without setup": (runtime * (raw["iterate_time"] + raw["rebuild_time"] + raw["cleanup_time"]) / exact)
         .fillna(0).clip(lower=c.TIME_FLOOR),
         "rebuild + cleanup": (runtime * (raw["rebuild_time"] + raw["cleanup_time"]) / exact).fillna(0),
+        "rebuild": (runtime * raw["rebuild_time"] / exact).fillna(0),
+        "cleanup": (runtime * raw["cleanup_time"] / exact).fillna(0),
     }
     # setup: run_time_exact minus iterations, rebuilds and dual cleanup, as in
     # plot_time_split.py (item 3g, Sec. 7.4: growth 1,000 -> 10,000 and its size
@@ -50,6 +55,12 @@ def decomposition_growth():
     parts["setup"] = (raw["run_time_exact"] - raw["iterate_time"] - raw["rebuild_time"]
                       - raw["cleanup_time"]).clip(lower=0)
     primal = (raw["pr_ph1"] + raw["pr_ph2"]).clip(lower=1)
+    return raw, parts, primal
+
+
+def decomposition_growth():
+    """Print the growth of the parts of decomposition_parts()."""
+    raw, parts, primal = decomposition_parts()
     print("decomposition instances:", raw["instance"].nunique())
     for low in (10, 1000):
         for arm in c.MAIN_ARMS:
@@ -62,6 +73,52 @@ def decomposition_growth():
             out["primal iterations (count)"] = "x%.2f" % (g[10000] / g[low])
             print("  %s growth %d -> 10000: %s" % (c.label_short(arm), low, out))
 
+
+
+DECOMP_ROWS = [("runtime", "runtime"), ("primal iterations (time)", "primal iterations"),
+               ("rebuild", "rebuilds"), ("cleanup", "dual cleanup"), ("setup", "setup"),
+               ("without setup", "runtime without setup")]
+
+
+def decomposition_table():
+    """Table of the runtime decomposition (log_pricing, Sec. 6.4): shifted geometric
+    means (shift 1 s) of the parts of decomposition_parts() for TRI and lambda at
+    every number of breakpoints, the geometric mean of the primal iterations, and
+    the factor from 10 to 10,000 breakpoints, left out where the value at 10
+    breakpoints rounds to 0.000. Shifted geometric means of the parts do not add up
+    to that of the runtime. Also prints, for the text, the number of runs with a dual
+    cleanup and the mean share of the setup in the runtime at 10,000 breakpoints."""
+    raw, parts, primal = decomposition_parts()
+    n = raw["instance"].nunique()
+    bps = list(c.BREAKPOINTS)
+    head = " & ".join("{:,}".format(b).replace(",", "{,}") for b in bps)
+    lines = [r"\begin{tabular}{ll" + "r" * len(bps) + "r}", r"\toprule",
+             r" & & \multicolumn{%d}{c}{breakpoints} & \\" % len(bps),
+             r"\cmidrule(lr){3-%d}" % (2 + len(bps)),
+             r"solver & part & " + head + r" & factor \\", r"\midrule"]
+    for k, arm in enumerate(c.MAIN_ARMS):
+        m = raw["arm"] == arm
+        rows = []
+        for key, label in DECOMP_ROWS:
+            v = [c.sgm(parts[key][m & (raw["breakpoints"] == b)], c.TIME_SHIFT) for b in bps]
+            rows.append((label + r" [s]", ["%.3f" % x for x in v], v[-1] / v[0] if v[0] >= 0.0005 else None))
+        g = [float(np.exp(np.log(primal[m & (raw["breakpoints"] == b)]).mean())) for b in bps]
+        rows.insert(2, ("primal iterations [count]", ["{:,.0f}".format(x).replace(",", "{,}") for x in g], g[-1] / g[0]))
+        for r, (label, vals, fac) in enumerate(rows):
+            name = (r"\multirow{%d}{*}{%s}" % (len(rows), c.ARMS[arm][1])) if r == 0 else ""
+            lines.append("%s & %s & %s & %s \\\\" % (name, label, " & ".join(vals), "--" if fac is None else "%.1f" % fac))
+        if k < len(c.MAIN_ARMS) - 1:
+            lines.append(r"\midrule")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    os.makedirs(c.TABLE_DIR, exist_ok=True)
+    with open(os.path.join(c.TABLE_DIR, "decomposition_chapter.tex"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    for arm in c.MAIN_ARMS:
+        m = (raw["arm"] == arm) & (raw["breakpoints"] == bps[-1])
+        share = (parts["setup"] / raw["run_time_exact"])[m]
+        print("  %s at %d: dual cleanup on %d of %d runs, mean setup share %.3f, above one half on %d" % (
+            c.label_short(arm), bps[-1], (raw["cleanup_time"][m] > 0).sum(), m.sum(), share.mean(), (share > 0.5).sum()))
+    print("decomposition table: %d instances, written to %s" % (n, os.path.join(c.TABLE_DIR, "decomposition_chapter.tex")))
 
 def failure_numbers(tp, cls):
     """Failures of Sec. 7.1: runs on which at least one of the five solvers
@@ -93,6 +150,7 @@ def failure_numbers(tp, cls):
 
 def main():
     decomposition_growth()
+    decomposition_table()
     arms = c.CHAPTER_ARMS
     data = c.load(arms=arms, verbose=False)
     failure_numbers(c.wide(data, "time_par"), c.wide(data, "cls"))
